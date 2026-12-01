@@ -19,9 +19,14 @@ from .repository import Repository
 NOTIFY_ROLES = ("専務理事",)
 
 
-def notify_sed(repo: Repository, text: str, now: datetime, kind: str) -> bool:
-    """専務理事に送る。送った（送る相手がいない場合も含む）なら True、静音時間・停止中は False。"""
-    if is_quiet_hours(now, repo.get_settings()):
+def notify_sed(repo: Repository, text: str, now: datetime, kind: str,
+               urgent: bool = False) -> bool:
+    """専務理事に送る。送った（送る相手がいない場合も含む）なら True、静音時間・停止中は False。
+
+    urgent は会議中にすぐ知らせたいこと（会議ボットの定足数・待合室）。夜の会議でも届くよう
+    静音時間と1日の上限を外す。停止スイッチは効く。
+    """
+    if not urgent and is_quiet_hours(now, repo.get_settings()):
         return False
     targets = [m.member_id for m in repo.list_members()
                if m.officer_role in NOTIFY_ROLES and m.line_user_id
@@ -34,5 +39,5 @@ def notify_sed(repo: Repository, text: str, now: datetime, kind: str) -> bool:
     repo.save_delivery_job(job)
     report = execute_delivery(repo, job, text, now=now,
                               sender=line_push.member_messages_sender(
-                                  repo, [TextMessage(text=text)]))
+                                  repo, [TextMessage(text=text)]), urgent=urgent)
     return not (report.halted or report.deferred)

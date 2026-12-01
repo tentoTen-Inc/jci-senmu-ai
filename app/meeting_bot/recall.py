@@ -30,7 +30,13 @@ from datetime import datetime
 
 from .. import config
 from ..models import MeetingBotSetting, MeetingBotStatus, Utterance
-from .provider import AmbiguousError, BotEvent, ProviderError, TranscriptResult
+from .provider import (
+    AmbiguousError,
+    BotEvent,
+    ParticipantInfo,
+    ProviderError,
+    TranscriptResult,
+)
 
 logger = logging.getLogger("jci-agent")
 
@@ -401,11 +407,27 @@ class RecallProvider:
         if event in ("participant_events.join", "participant_events.leave"):
             kind = "participant_join" if event.endswith("join") else "participant_leave"
             return [BotEvent(kind=kind, bot_id=bot_id, at=at, data=inner,
+                             participant=parse_participant(inner.get("participant") or {}),
                              event_id=_event_key(event, bot_id, inner))]
         if event == "transcript.data":
             return [BotEvent(kind="transcript", bot_id=bot_id, at=at, data=inner,
                              event_id=_event_key(event, bot_id, inner))]
         return [BotEvent(kind="other", bot_id=bot_id, at=at, detail=event, data=inner)]
+
+
+def parse_participant(item: dict) -> ParticipantInfo | None:
+    """Recall の参加者。Meet は入り直すと番号（id）が変わることがあるので、
+    Meet の固定の参加者 ID（extra_data.google_meet.static_participant_id）で同じ人を見分ける。
+    """
+    pid = item.get("id")
+    if pid is None:
+        return None
+    extra = item.get("extra_data") or {}
+    static = (extra.get("google_meet") or {}).get("static_participant_id")
+    return ParticipantInfo(key=f"meet:{static}" if static else f"id:{pid}",
+                           platform_id=str(pid), name=str(item.get("name") or ""),
+                           email=item.get("email") or None,
+                           is_host=bool(item.get("is_host")))
 
 
 def _parse_time(value) -> datetime | None:

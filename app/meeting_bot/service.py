@@ -27,6 +27,7 @@ from ..models import (
 )
 from ..repository import Repository
 from ..sed_notice import notify_sed
+from . import presence
 from .provider import AmbiguousError, BotEvent, MeetingBotProvider, ProviderError, get_provider
 
 logger = logging.getLogger("jci-agent")
@@ -251,10 +252,11 @@ def leave(repo: Repository, event_id: str, now: datetime,
 # 状態・録音・文字起こしの更新
 # --------------------------------------------------------------------------- #
 def _notify_once(repo: Repository, bot: MeetingBot, key: str, text: str,
-                 now: datetime) -> None:
+                 now: datetime, *, urgent: bool = False) -> None:
+    """urgent は会議の最中の知らせ（待合室・入れない）。夜の会議でも静音時間で止めない。"""
     if key in bot.notified:
         return
-    if notify_sed(repo, text, now, kind="meeting_bot"):
+    if notify_sed(repo, text, now, kind="meeting_bot", urgent=urgent):
         bot.notified.append(key)
         repo.save_meeting_bot(bot)
 
@@ -283,19 +285,22 @@ def _apply_status(repo: Repository, bot: MeetingBot, ev: BotEvent, now: datetime
     if ev.status in (MeetingBotStatus.left, MeetingBotStatus.failed):
         bot.left_at = ev.at or now
     repo.save_meeting_bot(bot)
+    if ev.status in TERMINAL:
+        # 会議が終わった。定足数の推移を退出の時刻までで締める（知らせはもう出さない）
+        presence.evaluate(repo, bot, now, notify=False)
     title = _title(repo, bot)
     if ev.status == MeetingBotStatus.waiting_room:
         _notify_once(repo, bot, "waiting_room",
                      f"【会議ボット】「{title}」の待合室でボットが待っています。"
-                     "Meet で参加を承認してください。", now)
+                     "Meet で参加を承認してください。", now, urgent=True)
     elif ev.status == MeetingBotStatus.failed:
         _notify_once(repo, bot, "failed",
                      f"【会議ボット】「{title}」にボットが入れませんでした（{ev.detail}）。"
-                     "管理画面から入れ直せます。", now)
+                     "管理画面から入れ直せます。", now, urgent=True)
     elif ev.status == MeetingBotStatus.left and "waiting_room" in (ev.detail or ""):
         _notify_once(repo, bot, "waiting_room_timeout",
                      f"【会議ボット】「{title}」の待合室で承認されず、ボットは退出しました。"
-                     "管理画面から入れ直せます。", now)
+                     "管理画面から入れ直せます。", now, urgent=True)
     return True
 
 
@@ -357,13 +362,18 @@ def apply_events(repo: Repository, events: list[BotEvent], now: datetime,
     """
     setting = repo.get_settings().meeting_bot
     updated = 0
+    attended: dict[str, MeetingBot] = {}
     for ev in events:
         if not ev.bot_id:
             continue
         bot = repo.get_meeting_bot_by_bot_id(ev.bot_id)
         if bot is None:
             continue
-        if ev.kind == "status":
+        if ev.kind in ("participant_join", "participant_leave"):
+            changed = presence.record_participant_event(repo, bot, ev, now)
+            if changed:
+                attended[bot.event_id] = bot
+        elif ev.kind == "status":
             changed = _apply_status(repo, bot, ev, now)
         elif ev.kind == "recording_done":
             changed = _apply_recording_done(repo, bot, ev, setting, now,
@@ -373,9 +383,11 @@ def apply_events(repo: Repository, events: list[BotEvent], now: datetime,
         elif ev.kind in ("recording_failed", "transcript_failed"):
             changed = _apply_artifact_failed(repo, bot, ev, now)
         else:
-            # 入退室（participant_*）は定足数の見張り（M-2）で使う。いまは受信箱に残すだけ
             changed = False
         updated += int(changed)
+    # 入退室が変わった会議の定足数を数え直す（欠けた・戻ったを知らせる）
+    for bot in attended.values():
+        presence.evaluate(repo, repo.get_meeting_bot(bot.event_id) or bot, now)
     return {"updated": updated}
 
 

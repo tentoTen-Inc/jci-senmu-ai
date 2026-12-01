@@ -1,5 +1,6 @@
 // 会議の「会議ボット」（docs/meeting-bot-design.md §3・§8.2）。段階1は聞くだけ。会議には何も出さない
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { ACTIVE, BOT_STATUS, TRANSCRIPT_STATUS, type Bot } from "./MeetingBotConsole";
 import MeetingBotTranscript from "./MeetingBotTranscript";
@@ -68,6 +69,14 @@ export default function MeetingBotPanel({ eventId }: { eventId: string }) {
           </select>
         </label>
         <div className="ml-auto flex gap-2">
+          {bot && bot.status !== "scheduled" && bot.status !== "requested" && bot.status !== "cancelled" && (
+            <Link
+              to={`/meeting-live?id=${encodeURIComponent(bot.event_id)}`}
+              className="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-xs font-bold hover:bg-gray-200"
+            >
+              出席と定足数を見る
+            </Link>
+          )}
           {!active || bot?.status === "scheduled" ? (
             <Button size="sm" disabled={busy} onClick={() => run("/join", { method: "POST" }, "ボットを会議に向かわせました")}>
               いますぐ入れる

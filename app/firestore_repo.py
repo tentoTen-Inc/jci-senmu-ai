@@ -5,6 +5,7 @@ Repository プロトコルを満たす。ライブ接続を伴うため CI で�
 """
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 
 from .models import (
@@ -30,6 +31,8 @@ from .models import (
     LinkRequest,
     LinkState,
     MeetingBot,
+    MeetingBotAlias,
+    MeetingBotParticipant,
     MeetingBotTranscript,
     MeetingBotWebhook,
     MeetingBotWebhookStatus,
@@ -43,6 +46,7 @@ from .models import (
     PendingProposalCreate,
     PollResponse,
     Proposal,
+    QuorumSnapshot,
     RelayPost,
     ReminderPolicy,
     ScheduledPost,
@@ -87,6 +91,9 @@ COL_MINUTES = "meetingMinutes"  # 会議の議事録（docs/meeting-minutes-desi
 COL_MEETING_BOTS = "meetingBots"  # 会議ボット（docs/meeting-bot-design.md §7）
 COL_MEETING_BOT_TRANSCRIPTS = "meetingBotTranscripts"  # 会議ボットの文字起こし（§6）
 COL_MEETING_BOT_WEBHOOKS = "meetingBotWebhooks"  # 業者の Webhook の受信箱（§8.1）
+COL_MEETING_BOT_ALIASES = "meetingBotAliases"  # 手で結び付けた表示名 → 会員（§4.2）
+SUB_PARTICIPANTS = "participants"  # meetingBots/{event_id}/participants（§4.2）
+SUB_NOTICES = "notices"  # meetingBots/{event_id}/notices（知らせの印。二重に出さない）
 COL_LINE_EVENT_CLAIMS = "lineEventClaims"  # TTL（expire_at）で自動削除
 LINE_EVENT_CLAIM_TTL = timedelta(days=7)  # LINE の再送・Pub/Sub の保持（7日）より長く
 SETTINGS_DOC = "global"
@@ -580,6 +587,11 @@ class FirestoreRepository:
         return [MeetingBot.model_validate(d.to_dict())
                 for d in self._db.collection(COL_MEETING_BOTS).stream()]
 
+    def list_meeting_bots_by_status(self, status: str) -> list[MeetingBot]:
+        # 1分おきの見張りから呼ぶので、参加中のボットだけを読む
+        query = self._db.collection(COL_MEETING_BOTS).where("status", "==", str(status))
+        return [MeetingBot.model_validate(d.to_dict()) for d in query.stream()]
+
     def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None:
         self._db.collection(COL_MEETING_BOT_TRANSCRIPTS).document(transcript.event_id).set(
             transcript.model_dump(mode="json"))
@@ -608,6 +620,64 @@ class FirestoreRepository:
                  .where("status", "==", MeetingBotWebhookStatus.pending.value).limit(limit))
         items = [MeetingBotWebhook.model_validate(d.to_dict()) for d in query.stream()]
         return sorted(items, key=lambda h: h.received_at)
+
+    def _participants(self, event_id: str):
+        return self._db.collection(COL_MEETING_BOTS).document(event_id).collection(
+            SUB_PARTICIPANTS)
+
+    def save_meeting_bot_participant(self, participant: MeetingBotParticipant) -> None:
+        self._participants(participant.event_id).document(participant.participant_id).set(
+            participant.model_dump(mode="json"))
+
+    def get_meeting_bot_participant(self, event_id: str,
+                                    participant_id: str) -> MeetingBotParticipant | None:
+        snap = self._participants(event_id).document(participant_id).get()
+        return MeetingBotParticipant.model_validate(snap.to_dict()) if snap.exists else None
+
+    def list_meeting_bot_participants(self, event_id: str) -> list[MeetingBotParticipant]:
+        return [MeetingBotParticipant.model_validate(d.to_dict())
+                for d in self._participants(event_id).stream()]
+
+    def delete_meeting_bot_participant(self, event_id: str, participant_id: str) -> None:
+        self._participants(event_id).document(participant_id).delete()
+
+    @staticmethod
+    def _alias_doc_id(name_key: str) -> str:
+        # 表示名には「/」などが入りうるので、文書 ID はハッシュにする
+        return hashlib.sha256(name_key.encode()).hexdigest()[:32]
+
+    def get_meeting_bot_alias(self, name_key: str) -> MeetingBotAlias | None:
+        snap = self._db.collection(COL_MEETING_BOT_ALIASES).document(
+            self._alias_doc_id(name_key)).get()
+        return MeetingBotAlias.model_validate(snap.to_dict()) if snap.exists else None
+
+    def save_meeting_bot_alias(self, alias: MeetingBotAlias) -> None:
+        self._db.collection(COL_MEETING_BOT_ALIASES).document(
+            self._alias_doc_id(alias.name_key)).set(alias.model_dump(mode="json"))
+
+    def claim_meeting_bot_notice(self, event_id: str, key: str) -> bool:
+        from google.api_core.exceptions import Conflict
+
+        try:
+            # create は原子的。同時に判定が走っても、知らせは片方だけが出す
+            self._db.collection(COL_MEETING_BOTS).document(event_id).collection(
+                SUB_NOTICES).document(key).create({"at": datetime.now(UTC).isoformat()})
+        except Conflict:
+            return False
+        return True
+
+    def release_meeting_bot_notice(self, event_id: str, key: str) -> None:
+        self._db.collection(COL_MEETING_BOTS).document(event_id).collection(
+            SUB_NOTICES).document(key).delete()
+
+    def list_meeting_bot_notices(self, event_id: str) -> set[str]:
+        return {d.id for d in self._db.collection(COL_MEETING_BOTS).document(event_id)
+                .collection(SUB_NOTICES).stream()}
+
+    def save_meeting_bot_quorum(self, event_id: str, snapshot: QuorumSnapshot) -> None:
+        # 定足数の欄だけを書く（同時に届いた状態の更新を古い値で上書きしない）
+        self._db.collection(COL_MEETING_BOTS).document(event_id).update(
+            {"quorum": snapshot.model_dump(mode="json")})
 
     def save_minutes(self, minutes: MeetingMinutes) -> None:
         self._db.collection(COL_MINUTES).document(minutes.event_id).set(

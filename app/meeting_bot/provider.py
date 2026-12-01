@@ -23,6 +23,19 @@ class AmbiguousError(ProviderError):
 
 
 @dataclass
+class ParticipantInfo:
+    """入退室した参加者（業者に依存しない形）。"""
+
+    #: 同じ人を見分けるキー。Meet の固定 ID があればそれ（入り直しで業者の番号が変わるため）
+    key: str
+    #: 業者の参加者番号
+    platform_id: str
+    name: str
+    email: str | None = None
+    is_host: bool = False
+
+
+@dataclass
 class BotEvent:
     """業者の Webhook を、業者に依存しない形にしたもの。"""
 
@@ -40,6 +53,8 @@ class BotEvent:
     #: 録音・文字起こしの ID（recording_* / transcript_* のとき）
     recording_id: str | None = None
     transcript_id: str | None = None
+    #: 入退室した参加者（participant_join / participant_leave のとき）
+    participant: ParticipantInfo | None = None
     data: dict = field(default_factory=dict)
 
 

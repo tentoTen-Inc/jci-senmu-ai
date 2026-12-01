@@ -31,6 +31,8 @@ from .models import (
     LinkRequest,
     LinkState,
     MeetingBot,
+    MeetingBotAlias,
+    MeetingBotParticipant,
     MeetingBotTranscript,
     MeetingBotWebhook,
     MeetingBotWebhookStatus,
@@ -44,6 +46,7 @@ from .models import (
     PendingProposalCreate,
     PollResponse,
     Proposal,
+    QuorumSnapshot,
     RelayPost,
     ReminderPolicy,
     ScheduledPost,
@@ -192,6 +195,7 @@ class Repository(Protocol):
     def get_meeting_bot(self, event_id: str) -> MeetingBot | None: ...
     def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None: ...
     def list_meeting_bots(self) -> list[MeetingBot]: ...
+    def list_meeting_bots_by_status(self, status: str) -> list[MeetingBot]: ...
     def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None: ...
     def get_meeting_bot_transcript(self, event_id: str) -> MeetingBotTranscript | None: ...
     def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
@@ -200,6 +204,25 @@ class Repository(Protocol):
 
     def save_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> None: ...
     def list_pending_meeting_bot_webhooks(self, limit: int = 50) -> list[MeetingBotWebhook]: ...
+    def save_meeting_bot_participant(self, participant: MeetingBotParticipant) -> None: ...
+    def get_meeting_bot_participant(self, event_id: str,
+                                    participant_id: str) -> MeetingBotParticipant | None: ...
+    def list_meeting_bot_participants(self, event_id: str) -> list[MeetingBotParticipant]: ...
+    def delete_meeting_bot_participant(self, event_id: str, participant_id: str) -> None: ...
+    def get_meeting_bot_alias(self, name_key: str) -> MeetingBotAlias | None: ...
+    def save_meeting_bot_alias(self, alias: MeetingBotAlias) -> None: ...
+    def claim_meeting_bot_notice(self, event_id: str, key: str) -> bool:
+        """会議ごとの知らせの印を付ける。既に付いていれば False（同じ知らせを二重に出さない）。"""
+        ...
+
+    def release_meeting_bot_notice(self, event_id: str, key: str) -> None:
+        """送れなかった知らせの印を外す（次の判定で送り直す）。"""
+        ...
+
+    def list_meeting_bot_notices(self, event_id: str) -> set[str]: ...
+    def save_meeting_bot_quorum(self, event_id: str, snapshot: QuorumSnapshot) -> None:
+        """定足数の判定の結果だけを書く（ボットの状態の更新と取り合わない）。"""
+        ...
     def get_minutes(self, event_id: str) -> MeetingMinutes | None: ...
 
 
@@ -226,6 +249,9 @@ class InMemoryRepository:
         self._meeting_bots: dict[str, MeetingBot] = {}
         self._meeting_bot_transcripts: dict[str, MeetingBotTranscript] = {}
         self._meeting_bot_webhooks: dict[str, MeetingBotWebhook] = {}
+        self._meeting_bot_participants: dict[tuple[str, str], MeetingBotParticipant] = {}
+        self._meeting_bot_aliases: dict[str, MeetingBotAlias] = {}
+        self._meeting_bot_notices: set[tuple[str, str]] = set()
         self._doc_turns: dict[str, list[DocTurn]] = {}
         self._doc_edits: dict[tuple[str, str], DocEdit] = {}
         self._proposal_creates: dict[str, PendingProposalCreate] = {}
@@ -635,6 +661,10 @@ class InMemoryRepository:
     def list_meeting_bots(self) -> list[MeetingBot]:
         return [b.model_copy(deep=True) for b in self._meeting_bots.values()]
 
+    def list_meeting_bots_by_status(self, status: str) -> list[MeetingBot]:
+        return [b.model_copy(deep=True) for b in self._meeting_bots.values()
+                if b.status == status]
+
     def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None:
         self._meeting_bot_transcripts[transcript.event_id] = transcript.model_copy(deep=True)
 
@@ -656,6 +686,46 @@ class InMemoryRepository:
                         if h.status == MeetingBotWebhookStatus.pending),
                        key=lambda h: h.received_at)
         return [h.model_copy(deep=True) for h in items[:limit]]
+
+    def save_meeting_bot_participant(self, participant: MeetingBotParticipant) -> None:
+        self._meeting_bot_participants[(participant.event_id, participant.participant_id)] = \
+            participant.model_copy(deep=True)
+
+    def get_meeting_bot_participant(self, event_id: str,
+                                    participant_id: str) -> MeetingBotParticipant | None:
+        item = self._meeting_bot_participants.get((event_id, participant_id))
+        return item.model_copy(deep=True) if item else None
+
+    def list_meeting_bot_participants(self, event_id: str) -> list[MeetingBotParticipant]:
+        return [p.model_copy(deep=True) for (eid, _), p in self._meeting_bot_participants.items()
+                if eid == event_id]
+
+    def delete_meeting_bot_participant(self, event_id: str, participant_id: str) -> None:
+        self._meeting_bot_participants.pop((event_id, participant_id), None)
+
+    def get_meeting_bot_alias(self, name_key: str) -> MeetingBotAlias | None:
+        item = self._meeting_bot_aliases.get(name_key)
+        return item.model_copy(deep=True) if item else None
+
+    def save_meeting_bot_alias(self, alias: MeetingBotAlias) -> None:
+        self._meeting_bot_aliases[alias.name_key] = alias.model_copy(deep=True)
+
+    def claim_meeting_bot_notice(self, event_id: str, key: str) -> bool:
+        if (event_id, key) in self._meeting_bot_notices:
+            return False
+        self._meeting_bot_notices.add((event_id, key))
+        return True
+
+    def release_meeting_bot_notice(self, event_id: str, key: str) -> None:
+        self._meeting_bot_notices.discard((event_id, key))
+
+    def list_meeting_bot_notices(self, event_id: str) -> set[str]:
+        return {k for eid, k in self._meeting_bot_notices if eid == event_id}
+
+    def save_meeting_bot_quorum(self, event_id: str, snapshot: QuorumSnapshot) -> None:
+        bot = self._meeting_bots.get(event_id)
+        if bot is not None:
+            bot.quorum = snapshot.model_copy(deep=True)
 
     def get_minutes(self, event_id: str) -> MeetingMinutes | None:
         item = self._minutes.get(event_id)
