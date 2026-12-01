@@ -20,7 +20,7 @@ import time
 import urllib.parse
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from linebot.v3 import WebhookParser
@@ -639,56 +639,65 @@ def tasks_relay():
     if not repo.claim_once(slot):
         return {"skipped": "already_ran", "slot": slot}
     result = relay.process(repo, now)
-    # 5分おきの処理に相乗りして、会議ボットの上限時間を見る（docs/meeting-bot-design.md §3.3）
+    # 5分おきの処理に相乗りして、会議ボットの上限時間を見る（docs/meeting-bot-design.md §3.3）。
+    # Webhook の受信箱に残った分（応答の後ろの処理の取りこぼし・業者の一時障害）も拾い直す
     try:
-        result["meeting_bot"] = meeting_bot_service.enforce_limits(repo, now)
+        result["meeting_bot"] = {
+            **meeting_bot_service.enforce_limits(repo, now),
+            "webhooks": meeting_bot_service.process_pending(repo, now),
+        }
     except Exception:  # noqa: BLE001 - 周知の転送を止めない
-        logger.exception("会議ボットの上限の確認に失敗しました")
+        logger.exception("会議ボットの上限・受信箱の確認に失敗しました")
     return result
 
 
 # --------------------------------------------------------------------------- #
-# 会議ボットの Webhook（docs/meeting-bot-design.md §8.1。公開・照合付き）
+# 会議ボットの Webhook（docs/meeting-bot-design.md §8.1。公開・署名で照合）
+#   1) 受け取ったままの本文で業者の署名を確かめる（合わなければ 401、何もしない）
+#   2) 受信箱（Firestore）に置く。同じ webhook-id の再送は置かない
+#   3) すぐ 200 を返し、処理は応答の後ろで行う。取りこぼし・失敗は5分おきの処理が拾い直す
+# ログには webhook-id・イベント名・照合の結果だけを出す（本文・署名・ヘッダは出さない）
 # --------------------------------------------------------------------------- #
-def _apply_bot_webhook(body: dict) -> dict:
+async def _receive_bot_webhook(request: Request, source: str,
+                               background: BackgroundTasks) -> Response:
     repo = get_repo()
-    setting = repo.get_settings().meeting_bot
-    try:
-        events = get_meeting_bot_provider(setting.provider).parse_webhook(body)
-    except Exception:  # noqa: BLE001 - 形の違う本文で 500 を返さない（業者が再送し続ける）
-        logger.exception("会議ボットの Webhook を読めませんでした")
-        return {"ok": True, "applied": 0}
-    fresh = [e for e in events if not e.event_id or repo.claim_once(f"mbot:{e.event_id}")]
-    result = meeting_bot_service.apply_events(repo, fresh, datetime.now())
-    return {"ok": True, "received": len(events), **result}
-
-
-@app.post("/webhooks/meeting-bot/status")
-async def meeting_bot_status_webhook(request: Request):
-    """業者のワークスペースの Webhook（ボットの状態の変化）。署名を確かめる。"""
-    secret = meeting_bot_service.webhook_secret()
+    provider = get_meeting_bot_provider(repo.get_settings().meeting_bot.provider)
     raw = await request.body()
-    if not secret or not meeting_bot_service.verify_signature(
-            secret, dict(request.headers), raw, time.time()):
+    headers = dict(request.headers)
+    if not provider.verify_request(headers, raw, time.time()):
+        logger.warning("会議ボットの Webhook の署名が合いません: source=%s", source)
         return JSONResponse(status_code=401, content={"detail": "invalid signature"})
     try:
         body = json.loads(raw or b"{}")
     except ValueError:
         return JSONResponse(status_code=400, content={"detail": "invalid json"})
-    return _apply_bot_webhook(body)
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"detail": "invalid body"})
+    webhook_id = headers.get("webhook-id") or headers.get("svix-id") or ""
+    now = datetime.now()
+    hook = await run_in_threadpool(meeting_bot_service.receive_webhook, repo, source=source,
+                                   webhook_id=webhook_id, body=body, now=now)
+    logger.info("会議ボットの Webhook を受け取りました: source=%s id=%s event=%s new=%s",
+                source, webhook_id, body.get("event"), hook is not None)
+    if hook is not None:
+        background.add_task(meeting_bot_service.process_webhook, repo, hook, now)
+    return JSONResponse({"ok": True, "duplicate": hook is None})
+
+
+@app.post("/webhooks/meeting-bot/status")
+async def meeting_bot_status_webhook(request: Request, background: BackgroundTasks):
+    """業者のワークスペースの Webhook（ボットの状態・録音・文字起こしの変化）。"""
+    return await _receive_bot_webhook(request, "status", background)
 
 
 @app.post("/webhooks/meeting-bot/rt/{token}")
-async def meeting_bot_realtime_webhook(token: str, request: Request):
-    """ボットごとのリアルタイムの受け口（入退室・発言）。URL のトークンを照合する。"""
+async def meeting_bot_realtime_webhook(token: str, request: Request,
+                                       background: BackgroundTasks):
+    """ボットごとのリアルタイムの受け口（入退室）。URL のトークンと業者の署名の両方で照合する。"""
     expected = meeting_bot_service.webhook_token()
     if not expected or not hmac.compare_digest(token, expected):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    try:
-        body = await request.json()
-    except ValueError:
-        return JSONResponse(status_code=400, content={"detail": "invalid json"})
-    return _apply_bot_webhook(body)
+    return await _receive_bot_webhook(request, "realtime", background)
 
 
 @app.get("/files/{token}")

@@ -8,18 +8,26 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
-from ..models import MeetingBotSetting, MeetingBotStatus
+from ..models import MeetingBotSetting, MeetingBotStatus, Utterance
 
 
 class ProviderError(Exception):
     """業者の API が失敗した（未設定・通信・業者側の拒否）。"""
 
 
+class AmbiguousError(ProviderError):
+    """通信が切れた・業者が混んでいて、頼んだことが通ったか分からない。
+
+    同じ冪等キーでやり直せば二重にならない（Recall は1時間、結果を覚えている）。
+    """
+
+
 @dataclass
 class BotEvent:
     """業者の Webhook を、業者に依存しない形にしたもの。"""
 
-    #: status（ボットの状態の変化）/ participant_join / participant_leave / transcript / other
+    #: status（ボットの状態の変化）/ participant_join / participant_leave / transcript /
+    #: recording_done / recording_failed / transcript_done / transcript_failed / other
     kind: str
     bot_id: str
     #: 業者側のイベントの ID（再送の重複を捨てる）。無ければ None
@@ -29,7 +37,16 @@ class BotEvent:
     status: MeetingBotStatus | None = None
     #: 業者の状態コード・理由（表示・知らせ用）
     detail: str | None = None
+    #: 録音・文字起こしの ID（recording_* / transcript_* のとき）
+    recording_id: str | None = None
+    transcript_id: str | None = None
     data: dict = field(default_factory=dict)
+
+
+@dataclass
+class TranscriptResult:
+    utterances: list[Utterance]
+    language: str | None = None
 
 
 class MeetingBotProvider(Protocol):
@@ -37,9 +54,17 @@ class MeetingBotProvider(Protocol):
 
     def is_configured(self) -> bool: ...
 
+    def config_status(self) -> dict:
+        """管理画面に出す設定の状態（秘密の値は含めない）。"""
+        ...
+
     def schedule(self, *, meeting_url: str, join_at: datetime, event_id: str,
-                 setting: MeetingBotSetting, realtime_url: str | None) -> str:
-        """ボットを予約して業者のボット ID を返す。"""
+                 setting: MeetingBotSetting, realtime_url: str | None,
+                 intent_id: str = "") -> str:
+        """ボットを予約して業者のボット ID を返す。
+
+        intent_id が同じなら、通信が切れてやり直しても業者側でボットは1つ（冪等）。
+        """
         ...
 
     def cancel(self, bot_id: str) -> None:
@@ -48,6 +73,18 @@ class MeetingBotProvider(Protocol):
 
     def leave(self, bot_id: str) -> None:
         """会議から退出させる。"""
+        ...
+
+    def request_transcript(self, recording_id: str, setting: MeetingBotSetting) -> str:
+        """会議の後の文字起こしを頼み、文字起こしの ID を返す。"""
+        ...
+
+    def fetch_transcript(self, transcript_id: str) -> TranscriptResult:
+        """できあがった文字起こしを取り出す。"""
+        ...
+
+    def verify_request(self, headers: dict[str, str], body: bytes, now_ts: float) -> bool:
+        """業者からの要求か（署名）を、受け取ったままの本文で確かめる。"""
         ...
 
     def parse_webhook(self, body: dict) -> list[BotEvent]: ...

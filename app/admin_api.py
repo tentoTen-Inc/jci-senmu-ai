@@ -764,3 +764,91 @@ def leave_event_bot(event_id: str,
     write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.leave",
                 target=event_id)
     return _bot_view(event_id)
+
+
+class MeetingBotJoinUrl(BaseModel):
+    meeting_url: str
+    title: str | None = None
+
+
+def _bot_summary(repo, bot) -> dict:
+    data = bot.model_dump(mode="json")
+    if not bot.title:
+        event = repo.get_event(bot.event_id)
+        data["title"] = event.title if event else bot.event_id
+    return data
+
+
+@router.get("/meeting-bot/status")
+def get_meeting_bot_status():
+    """会議ボットの設定の状態（秘密の値は返さない。足りない設定の名前だけ）。"""
+    from .file_links import public_base_url
+    from .meeting_bot import service as mbs
+    from .meeting_bot.provider import ProviderError
+    repo = get_repo()
+    setting = repo.get_settings().meeting_bot
+    try:
+        provider = mbs.get_provider(setting.provider).config_status()
+    except ProviderError as e:
+        provider = {"provider": setting.provider, "missing": [str(e)]}
+    missing = list(provider.get("missing") or [])
+    if not public_base_url():
+        missing.append("PUBLIC_BASE_URL")
+    if not mbs.webhook_token():
+        missing.append("meeting-bot-webhook-token")
+    return {"enabled": setting.enabled, "provider": provider.get("provider"),
+            "region": provider.get("region"), "missing": missing, "ready": not missing,
+            "webhook_path": "/webhooks/meeting-bot/status"}
+
+
+@router.get("/meeting-bot/bots")
+def list_meeting_bots(limit: int = 30):
+    """最近のボット（会議の予定から入れたものと、URL で入れたもの）。"""
+    repo = get_repo()
+    bots = sorted(repo.list_meeting_bots(), key=lambda b: b.created_at, reverse=True)
+    return {"items": [_bot_summary(repo, b) for b in bots[:max(1, min(limit, 100))]]}
+
+
+@router.post("/meeting-bot/bots")
+def create_meeting_bot(payload: MeetingBotJoinUrl,
+                       x_goog_authenticated_user_email: str | None = Header(default=None)):
+    """「URL で入れる（テスト）」。会議の予定が無い会議にボットを入れる。"""
+    from .meeting_bot import service as mbs
+    from .meeting_bot.provider import ProviderError
+    repo = get_repo()
+    try:
+        bot = mbs.join_url(repo, payload.meeting_url, payload.title, datetime.now())
+    except ProviderError as e:
+        raise HTTPException(status_code=502 if "Recall" in str(e) else 400, detail=str(e)) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.join_url",
+                target=bot.event_id)
+    return _bot_summary(repo, bot)
+
+
+@router.get("/meeting-bot/bots/{event_id}")
+def get_meeting_bot(event_id: str):
+    """ボットの状態と、取り込んだ文字起こし。"""
+    repo = get_repo()
+    bot = repo.get_meeting_bot(event_id)
+    if bot is None:
+        raise HTTPException(status_code=404, detail="bot not found")
+    transcript = repo.get_meeting_bot_transcript(event_id)
+    return {"bot": _bot_summary(repo, bot),
+            "transcript": transcript.model_dump(mode="json") if transcript else None}
+
+
+@router.post("/meeting-bot/bots/{event_id}/leave")
+def leave_meeting_bot(event_id: str,
+                      x_goog_authenticated_user_email: str | None = Header(default=None)):
+    from .meeting_bot import service as mbs
+    from .meeting_bot.provider import ProviderError
+    repo = get_repo()
+    if repo.get_meeting_bot(event_id) is None:
+        raise HTTPException(status_code=404, detail="bot not found")
+    try:
+        mbs.leave(repo, event_id, datetime.now())
+    except ProviderError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.leave",
+                target=event_id)
+    return get_meeting_bot(event_id)

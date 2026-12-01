@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
+import MeetingBotConsole from "../components/MeetingBotConsole";
 import MeetingBotSettings, { type MeetingBotSetting } from "../components/MeetingBotSettings";
 import NoticeMailSettings, { type NoticeMailValue } from "../components/NoticeMailSettings";
 import {
@@ -419,6 +420,7 @@ export default function Settings() {
           onSave={(v) => save({ meeting_bot: v }, "会議ボットの設定を保存しました")}
         />
       )}
+      {settings.meeting_bot?.enabled && <MeetingBotConsole />}
 
       {/* ------------------------------------------------ 催促のタイミング */}
       <Panel

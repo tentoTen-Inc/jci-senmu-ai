@@ -1,40 +1,61 @@
-"""会議ボットの予約・退出・状態の更新（docs/meeting-bot-design.md §3）。
+"""会議ボットの予約・退出・状態の更新・文字起こし（docs/meeting-bot-design.md §3・§6・§8）。
 
 段階1では会議に何も出さない。知らせは専務の LINE（sed_notice）だけ。
+
+予約は「意図を先に記録 → 業者に頼む → ボット ID を記録」の順にする。業者への要求には
+意図の ID を冪等キーとして付けるので、通信が切れても同じキーでやり直せば二重に入らない。
 """
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import logging
+import re
+import uuid
 from datetime import datetime, timedelta
 
 from .. import config
 from ..file_links import public_base_url
-from ..models import Event, EventStatus, MeetingBot, MeetingBotSetting, MeetingBotStatus
+from ..models import (
+    Event,
+    EventStatus,
+    MeetingBot,
+    MeetingBotSetting,
+    MeetingBotStatus,
+    MeetingBotTranscript,
+    MeetingBotWebhook,
+    MeetingBotWebhookStatus,
+    TranscriptStatus,
+)
 from ..repository import Repository
 from ..sed_notice import notify_sed
-from .provider import BotEvent, MeetingBotProvider, ProviderError, get_provider
+from .provider import AmbiguousError, BotEvent, MeetingBotProvider, ProviderError, get_provider
 
 logger = logging.getLogger("jci-agent")
 
-#: この時間内に始まる会議のボットを予約する（tick は毎時なので2時間）
-SCHEDULE_WINDOW = timedelta(hours=2)
+#: この時間内に始まる会議のボットを予約する。業者は10分より先の予約なら必ず時間どおりに
+#: 入れる（直前の依頼は空きのボットの取り合いになる）。毎時の tick は 8〜21 時だけ動くので、
+#: 翌朝の会議も前の晩のうちに予約できるよう24時間先まで見る
+SCHEDULE_WINDOW = timedelta(hours=24)
 #: 終わった状態（ここから戻さない。届く順番が前後した Webhook で状態を巻き戻さない）
 TERMINAL = (MeetingBotStatus.left, MeetingBotStatus.failed, MeetingBotStatus.cancelled)
-#: Svix の署名の時刻の許容（秒）
-SIGNATURE_TOLERANCE = 300
+#: 結果の分からない予約を同じ冪等キーでやり直せる間（業者は1時間覚えている。余裕を見て50分）
+INTENT_RETRY_WINDOW = timedelta(minutes=50)
+#: Webhook の受信箱のやり直しの上限（回）
+WEBHOOK_MAX_ATTEMPTS = 5
+#: 受け取った直後は受け口の後ろの処理に任せ、この時間を過ぎても残っている分だけ拾い直す
+WEBHOOK_SWEEP_DELAY = timedelta(seconds=60)
+
+#: 「URL で入れる（テスト）」で受け付ける会議の URL（https のみ）
+MEETING_URL_PATTERN = re.compile(
+    r"^https://(meet\.google\.com/|([\w-]+\.)?zoom\.us/|teams\.microsoft\.com/|"
+    r"teams\.live\.com/|([\w-]+\.)?webex\.com/)\S+$")
 
 
 def webhook_token() -> str | None:
-    """リアルタイムの受け口の URL に入れる照合用トークン（Secret Manager）。"""
+    """リアルタイムの受け口の URL に入れる照合用トークン（Secret Manager）。
+
+    受け口は業者の署名でも確かめる。トークンは URL を推測されにくくするための二重の鍵。
+    """
     return config.get_secret("MEETING_BOT_WEBHOOK_TOKEN", "meeting-bot-webhook-token")
-
-
-def webhook_secret() -> str | None:
-    """業者のワークスペースの Webhook の署名鍵（whsec_...）。"""
-    return config.get_secret("MEETING_BOT_WEBHOOK_SECRET", "meeting-bot-webhook-secret")
 
 
 def realtime_url() -> str | None:
@@ -56,27 +77,90 @@ def _provider(setting: MeetingBotSetting, provider: MeetingBotProvider | None):
     return provider or get_provider(setting.provider)
 
 
-def _create(repo: Repository, event: Event, setting: MeetingBotSetting, now: datetime,
-            join_at: datetime, provider: MeetingBotProvider) -> MeetingBot:
-    bot_id = provider.schedule(meeting_url=event.meet_url or "", join_at=join_at,
-                               event_id=event.event_id, setting=setting,
-                               realtime_url=realtime_url())
-    bot = MeetingBot(event_id=event.event_id, provider=provider.name, bot_id=bot_id,
-                     meeting_url=event.meet_url or "", event_start=event.datetime_start,
-                     join_at=join_at, created_at=now, updated_at=now)
+def _require_configured(prov: MeetingBotProvider) -> None:
+    if not prov.is_configured():
+        missing = ", ".join(prov.config_status().get("missing") or []) or "業者の設定"
+        raise ProviderError(f"会議ボットの設定が足りません（{missing}）")
+
+
+# --------------------------------------------------------------------------- #
+# 予約（意図 → 業者 → ボット ID）
+# --------------------------------------------------------------------------- #
+def _new_intent(*, event_id: str, provider: MeetingBotProvider, meeting_url: str,
+                event_start: datetime, join_at: datetime, now: datetime,
+                adhoc: bool = False, title: str | None = None) -> MeetingBot:
+    return MeetingBot(event_id=event_id, provider=provider.name, bot_id="",
+                      intent_id=uuid.uuid4().hex, status=MeetingBotStatus.requested,
+                      meeting_url=meeting_url, event_start=event_start, join_at=join_at,
+                      created_at=now, updated_at=now, adhoc=adhoc, title=title)
+
+
+def _dispatch(repo: Repository, bot: MeetingBot, setting: MeetingBotSetting, now: datetime,
+              provider: MeetingBotProvider) -> MeetingBot:
+    """記録済みの意図（requested）を業者に頼み、ボット ID を記録する。"""
+    try:
+        bot_id = provider.schedule(meeting_url=bot.meeting_url, join_at=max(bot.join_at, now),
+                                   event_id=bot.event_id, setting=setting,
+                                   realtime_url=realtime_url(), intent_id=bot.intent_id)
+    except AmbiguousError as e:
+        # 通ったか分からない。requested のまま残し、次の処理で同じ冪等キーでやり直す
+        bot.status_detail = f"予約の結果を確認中（{e}）"[:300]
+        bot.updated_at = now
+        repo.save_meeting_bot(bot)
+        raise
+    except ProviderError as e:
+        bot.status = MeetingBotStatus.failed
+        bot.status_detail = str(e)[:300]
+        bot.updated_at = now
+        repo.save_meeting_bot(bot)
+        raise
+    bot.bot_id = bot_id
+    bot.status = MeetingBotStatus.scheduled
+    bot.status_detail = None
+    bot.updated_at = now
     repo.save_meeting_bot(bot)
     return bot
 
 
+def _create(repo: Repository, event: Event, setting: MeetingBotSetting, now: datetime,
+            join_at: datetime, provider: MeetingBotProvider) -> MeetingBot:
+    bot = _new_intent(event_id=event.event_id, provider=provider, meeting_url=event.meet_url or "",
+                      event_start=event.datetime_start, join_at=join_at, now=now)
+    # 業者に頼む前に意図を記録する（頼んだ後に落ちても、ボットの行方を追える）
+    repo.save_meeting_bot(bot)
+    return _dispatch(repo, bot, setting, now, provider)
+
+
 def _cancel(repo: Repository, bot: MeetingBot, now: datetime,
             provider: MeetingBotProvider) -> None:
-    if bot.status == MeetingBotStatus.scheduled:
-        provider.cancel(bot.bot_id)
-    else:
-        provider.leave(bot.bot_id)
+    if bot.bot_id:
+        if bot.status == MeetingBotStatus.scheduled:
+            provider.cancel(bot.bot_id)
+        elif bot.status != MeetingBotStatus.requested:
+            provider.leave(bot.bot_id)
     bot.status = MeetingBotStatus.cancelled
     bot.updated_at = now
     repo.save_meeting_bot(bot)
+
+
+def reconcile_intent(repo: Repository, bot: MeetingBot, setting: MeetingBotSetting,
+                     now: datetime, provider: MeetingBotProvider) -> MeetingBot:
+    """結果の分からない予約（requested）を片付ける。
+
+    業者が冪等キーを覚えている間は同じキーでやり直す（作られていれば同じボット ID が返る）。
+    それを過ぎたら、二重に入れないよう新しくは頼まず、失敗として専務に確かめてもらう。
+    """
+    if now - bot.created_at <= INTENT_RETRY_WINDOW:
+        return _dispatch(repo, bot, setting, now, provider)
+    bot.status = MeetingBotStatus.failed
+    bot.status_detail = ("予約の結果を確かめられませんでした。"
+                         "業者の管理画面で、この会議のボットを確認してください")
+    bot.updated_at = now
+    repo.save_meeting_bot(bot)
+    _notify_once(repo, bot, "intent_unknown",
+                 f"【会議ボット】「{_title(repo, bot)}」のボットの予約の結果が分かりません。"
+                 "業者の管理画面で確認し、必要なら管理画面から入れ直してください。", now)
+    return bot
 
 
 def schedule_due(repo: Repository, now: datetime,
@@ -97,6 +181,8 @@ def schedule_due(repo: Repository, now: datetime,
         upcoming = now < event.datetime_start <= now + SCHEDULE_WINDOW
         want = wants_bot(event, setting)
         try:
+            if bot and bot.status == MeetingBotStatus.requested:
+                bot = reconcile_intent(repo, bot, setting, now, prov)
             if bot and bot.status == MeetingBotStatus.scheduled and (
                     not want or bot.event_start != event.datetime_start
                     or bot.meeting_url != event.meet_url):
@@ -119,13 +205,36 @@ def join_now(repo: Repository, event: Event, now: datetime,
     setting = repo.get_settings().meeting_bot
     if not event.meet_url:
         raise ProviderError("この会議には Meet がありません")
+    prov = _provider(setting, provider)
+    _require_configured(prov)
     bot = repo.get_meeting_bot(event.event_id)
+    if bot and bot.status == MeetingBotStatus.requested:
+        return reconcile_intent(repo, bot, setting, now, prov)
     if bot and bot.active and bot.status != MeetingBotStatus.scheduled:
         return bot
-    prov = _provider(setting, provider)
     if bot and bot.status == MeetingBotStatus.scheduled:
         _cancel(repo, bot, now, prov)
     return _create(repo, event, setting, now, now, prov)
+
+
+def join_url(repo: Repository, meeting_url: str, title: str | None, now: datetime,
+             provider: MeetingBotProvider | None = None) -> MeetingBot:
+    """管理画面の「URL で入れる（テスト）」。会議（Event）の無い会議にボットを入れる。
+
+    本番の入れ方は会議の予定からの予約（schedule_due）。これは確かめ・臨時の会議用。
+    """
+    url = (meeting_url or "").strip()
+    if not MEETING_URL_PATTERN.match(url):
+        raise ProviderError("Google Meet・Zoom・Teams・Webex の会議の URL（https://…）を入れてください")
+    setting = repo.get_settings().meeting_bot
+    prov = _provider(setting, provider)
+    _require_configured(prov)
+    event_id = f"adhoc-{now:%Y%m%d%H%M}-{uuid.uuid4().hex[:6]}"
+    bot = _new_intent(event_id=event_id, provider=prov, meeting_url=url, event_start=now,
+                      join_at=now, now=now, adhoc=True,
+                      title=(title or "").strip()[:80] or "URL で入れた会議")
+    repo.save_meeting_bot(bot)
+    return _dispatch(repo, bot, setting, now, prov)
 
 
 def leave(repo: Repository, event_id: str, now: datetime,
@@ -138,47 +247,184 @@ def leave(repo: Repository, event_id: str, now: datetime,
     return repo.get_meeting_bot(event_id)
 
 
+# --------------------------------------------------------------------------- #
+# 状態・録音・文字起こしの更新
+# --------------------------------------------------------------------------- #
 def _notify_once(repo: Repository, bot: MeetingBot, key: str, text: str,
                  now: datetime) -> None:
     if key in bot.notified:
         return
     if notify_sed(repo, text, now, kind="meeting_bot"):
         bot.notified.append(key)
+        repo.save_meeting_bot(bot)
 
 
 def _title(repo: Repository, bot: MeetingBot) -> str:
+    if bot.title:
+        return bot.title
     event = repo.get_event(bot.event_id)
     return event.title if event else bot.event_id
 
 
-def apply_events(repo: Repository, events: list[BotEvent], now: datetime) -> dict:
-    """業者の Webhook（状態の変化）を記録し、待合室・失敗を専務に知らせる。"""
+def _apply_status(repo: Repository, bot: MeetingBot, ev: BotEvent, now: datetime) -> bool:
+    if bot.status in TERMINAL or ev.status is None:
+        return False
+    bot.status = ev.status
+    bot.status_detail = ev.detail
+    bot.updated_at = now
+    if ev.status == MeetingBotStatus.in_call and bot.joined_at is None:
+        bot.joined_at = ev.at or now
+    if ev.status in (MeetingBotStatus.left, MeetingBotStatus.failed):
+        bot.left_at = ev.at or now
+    repo.save_meeting_bot(bot)
+    title = _title(repo, bot)
+    if ev.status == MeetingBotStatus.waiting_room:
+        _notify_once(repo, bot, "waiting_room",
+                     f"【会議ボット】「{title}」の待合室でボットが待っています。"
+                     "Meet で参加を承認してください。", now)
+    elif ev.status == MeetingBotStatus.failed:
+        _notify_once(repo, bot, "failed",
+                     f"【会議ボット】「{title}」にボットが入れませんでした（{ev.detail}）。"
+                     "管理画面から入れ直せます。", now)
+    elif ev.status == MeetingBotStatus.left and "waiting_room" in (ev.detail or ""):
+        _notify_once(repo, bot, "waiting_room_timeout",
+                     f"【会議ボット】「{title}」の待合室で承認されず、ボットは退出しました。"
+                     "管理画面から入れ直せます。", now)
+    return True
+
+
+def _apply_recording_done(repo: Repository, bot: MeetingBot, ev: BotEvent,
+                          setting: MeetingBotSetting, now: datetime,
+                          provider: MeetingBotProvider) -> bool:
+    if not ev.recording_id:
+        return False
+    bot.recording_id = ev.recording_id
+    bot.updated_at = now
+    if not setting.transcribe or bot.transcript_status in (TranscriptStatus.requested,
+                                                           TranscriptStatus.done):
+        repo.save_meeting_bot(bot)
+        return True
+    # 業者の文字起こしを頼む（冪等キーは録音の ID。再送・やり直しでも1つだけ）
+    bot.transcript_id = provider.request_transcript(ev.recording_id, setting)
+    bot.transcript_status = TranscriptStatus.requested
+    bot.transcript_detail = None
+    repo.save_meeting_bot(bot)
+    return True
+
+
+def _apply_transcript_done(repo: Repository, bot: MeetingBot, ev: BotEvent, now: datetime,
+                           provider: MeetingBotProvider) -> bool:
+    transcript_id = ev.transcript_id or bot.transcript_id
+    if not transcript_id:
+        return False
+    result = provider.fetch_transcript(transcript_id)
+    repo.save_meeting_bot_transcript(MeetingBotTranscript(
+        event_id=bot.event_id, transcript_id=transcript_id, language=result.language,
+        utterances=result.utterances, fetched_at=now))
+    bot.transcript_id = transcript_id
+    bot.transcript_status = TranscriptStatus.done
+    bot.transcript_detail = None
+    bot.utterance_count = len(result.utterances)
+    bot.updated_at = now
+    repo.save_meeting_bot(bot)
+    return True
+
+
+def _apply_artifact_failed(repo: Repository, bot: MeetingBot, ev: BotEvent,
+                           now: datetime) -> bool:
+    bot.transcript_status = TranscriptStatus.failed
+    bot.transcript_detail = ev.detail
+    if ev.transcript_id:
+        bot.transcript_id = ev.transcript_id
+    bot.updated_at = now
+    repo.save_meeting_bot(bot)
+    _notify_once(repo, bot, "transcript_failed",
+                 f"【会議ボット】「{_title(repo, bot)}」の文字起こしを作れませんでした"
+                 f"（{ev.detail}）。", now)
+    return True
+
+
+def apply_events(repo: Repository, events: list[BotEvent], now: datetime,
+                 provider: MeetingBotProvider | None = None) -> dict:
+    """業者の Webhook を記録する。状態の変化を反映し、録音ができたら文字起こしを頼み、
+    文字起こしができたら取り込む。業者の API の失敗は例外のまま返す（受信箱がやり直す）。
+    """
+    setting = repo.get_settings().meeting_bot
     updated = 0
     for ev in events:
-        if ev.kind != "status" or ev.status is None or not ev.bot_id:
+        if not ev.bot_id:
             continue
         bot = repo.get_meeting_bot_by_bot_id(ev.bot_id)
-        if bot is None or bot.status in TERMINAL:
+        if bot is None:
             continue
-        bot.status = ev.status
-        bot.status_detail = ev.detail
-        bot.updated_at = now
-        if ev.status == MeetingBotStatus.in_call and bot.joined_at is None:
-            bot.joined_at = ev.at or now
-        if ev.status in (MeetingBotStatus.left, MeetingBotStatus.failed):
-            bot.left_at = ev.at or now
-        title = _title(repo, bot)
-        if ev.status == MeetingBotStatus.waiting_room:
-            _notify_once(repo, bot, "waiting_room",
-                         f"【会議ボット】「{title}」の待合室でボットが待っています。"
-                         "Meet で参加を承認してください。", now)
-        elif ev.status == MeetingBotStatus.failed:
-            _notify_once(repo, bot, "failed",
-                         f"【会議ボット】「{title}」にボットが入れませんでした（{ev.detail}）。"
-                         "管理画面から入れ直せます。", now)
-        repo.save_meeting_bot(bot)
-        updated += 1
+        if ev.kind == "status":
+            changed = _apply_status(repo, bot, ev, now)
+        elif ev.kind == "recording_done":
+            changed = _apply_recording_done(repo, bot, ev, setting, now,
+                                            _provider(setting, provider))
+        elif ev.kind == "transcript_done":
+            changed = _apply_transcript_done(repo, bot, ev, now, _provider(setting, provider))
+        elif ev.kind in ("recording_failed", "transcript_failed"):
+            changed = _apply_artifact_failed(repo, bot, ev, now)
+        else:
+            # 入退室（participant_*）は定足数の見張り（M-2）で使う。いまは受信箱に残すだけ
+            changed = False
+        updated += int(changed)
     return {"updated": updated}
+
+
+# --------------------------------------------------------------------------- #
+# Webhook の受信箱（署名を確かめたら先に置き、2xx を返してから処理する）
+# --------------------------------------------------------------------------- #
+def receive_webhook(repo: Repository, *, source: str, webhook_id: str, body: dict,
+                    now: datetime) -> MeetingBotWebhook | None:
+    """署名を確かめた Webhook を受信箱に置く。同じ webhook-id の再送なら None。"""
+    hook = MeetingBotWebhook(webhook_id=webhook_id, source=source,
+                             event=str(body.get("event") or ""), body=body, received_at=now)
+    return hook if repo.add_meeting_bot_webhook(hook) else None
+
+
+def process_webhook(repo: Repository, hook: MeetingBotWebhook, now: datetime,
+                    provider: MeetingBotProvider | None = None) -> dict:
+    """受信箱の1件を処理する。失敗したら回数を数えて残し、後でやり直す。"""
+    setting = repo.get_settings().meeting_bot
+    prov = _provider(setting, provider)
+    hook.attempts += 1
+    try:
+        result = apply_events(repo, prov.parse_webhook(hook.body), now, prov)
+    except Exception as e:  # noqa: BLE001 - 業者の一時障害も形の違う本文も、記録して後で
+        hook.last_error = f"{type(e).__name__}: {str(e)[:200]}"
+        if hook.attempts >= WEBHOOK_MAX_ATTEMPTS:
+            hook.status = MeetingBotWebhookStatus.failed
+        repo.save_meeting_bot_webhook(hook)
+        logger.warning("会議ボットの Webhook の処理に失敗しました: id=%s event=%s attempts=%s %s",
+                       hook.webhook_id, hook.event, hook.attempts, type(e).__name__)
+        return {"ok": False}
+    hook.status = MeetingBotWebhookStatus.done
+    hook.last_error = None
+    hook.processed_at = now
+    repo.save_meeting_bot_webhook(hook)
+    logger.info("会議ボットの Webhook を処理しました: id=%s event=%s result=%s",
+                hook.webhook_id, hook.event, result)
+    return {"ok": True, **result}
+
+
+def process_pending(repo: Repository, now: datetime,
+                    provider: MeetingBotProvider | None = None, limit: int = 50) -> dict:
+    """受信箱に残っている分を処理する（5分おきの処理から呼ぶ。受け口の後ろの処理の取りこぼし・
+    業者の一時障害のやり直し）。受け取った直後のものは受け口の後ろの処理に任せる。
+    """
+    done = failed = 0
+    for hook in repo.list_pending_meeting_bot_webhooks(limit):
+        received = hook.received_at.replace(tzinfo=None) if hook.received_at.tzinfo \
+            else hook.received_at
+        if now - received < WEBHOOK_SWEEP_DELAY:
+            continue
+        if process_webhook(repo, hook, now, provider)["ok"]:
+            done += 1
+        else:
+            failed += 1
+    return {"processed": done, "failed": failed}
 
 
 def enforce_limits(repo: Repository, now: datetime,
@@ -198,23 +444,3 @@ def enforce_limits(repo: Repository, now: datetime,
         except ProviderError as e:
             logger.warning("会議ボットを退出させられませんでした: %s %s", bot.event_id, e)
     return {"left": left}
-
-
-def verify_signature(secret: str, headers: dict[str, str], body: bytes, now_ts: float) -> bool:
-    """Svix 形式の署名（webhook-id / webhook-timestamp / webhook-signature）を確かめる。"""
-    h = {k.lower(): v for k, v in headers.items()}
-    msg_id = h.get("webhook-id") or h.get("svix-id")
-    ts = h.get("webhook-timestamp") or h.get("svix-timestamp")
-    sigs = h.get("webhook-signature") or h.get("svix-signature")
-    if not (msg_id and ts and sigs):
-        return False
-    try:
-        if abs(now_ts - int(ts)) > SIGNATURE_TOLERANCE:
-            return False
-        key = base64.b64decode(secret.removeprefix("whsec_"))
-    except ValueError:
-        return False
-    expected = base64.b64encode(hmac.new(key, f"{msg_id}.{ts}.".encode() + body,
-                                         hashlib.sha256).digest()).decode()
-    return any(hmac.compare_digest(expected, part.split(",", 1)[-1])
-               for part in sigs.split() if part.startswith("v1,"))

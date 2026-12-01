@@ -1,16 +1,10 @@
 // 会議の「会議ボット」（docs/meeting-bot-design.md §3・§8.2）。段階1は聞くだけ。会議には何も出さない
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
+import { ACTIVE, BOT_STATUS, TRANSCRIPT_STATUS, type Bot } from "./MeetingBotConsole";
+import MeetingBotTranscript from "./MeetingBotTranscript";
 import { Badge, Button, ErrorNote, Panel, fmtDateTime, useUi } from "./ui";
 
-type Bot = {
-  bot_id: string;
-  status: "scheduled" | "joining" | "waiting_room" | "in_call" | "left" | "failed" | "cancelled";
-  join_at: string;
-  joined_at: string | null;
-  left_at: string | null;
-  status_detail: string | null;
-};
 type View = {
   setting_enabled: boolean;
   override: boolean | null;
@@ -19,21 +13,12 @@ type View = {
   bot: Bot | null;
 };
 
-const STATUS: Record<Bot["status"], { label: string; tone: "green" | "gray" | "red" | "amber" | "blue" }> = {
-  scheduled: { label: "予約済み", tone: "blue" },
-  joining: { label: "参加中（入室中）", tone: "blue" },
-  waiting_room: { label: "待合室で承認待ち", tone: "amber" },
-  in_call: { label: "会議に参加中", tone: "green" },
-  left: { label: "退出しました", tone: "gray" },
-  failed: { label: "入れませんでした", tone: "red" },
-  cancelled: { label: "取り消しました", tone: "gray" },
-};
-
 export default function MeetingBotPanel({ eventId }: { eventId: string }) {
   const { confirm, toast } = useUi();
   const [view, setView] = useState<View | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(false);
 
   const load = useCallback(() => {
     api<View>(`/events/${eventId}/bot`).then(setView).catch((e) => setErr(e.message));
@@ -55,16 +40,16 @@ export default function MeetingBotPanel({ eventId }: { eventId: string }) {
   if (err) return <Panel title="会議ボット"><ErrorNote>{err}</ErrorNote></Panel>;
   if (!view || !view.setting_enabled || !view.has_meet) return null;
   const bot = view.bot;
-  const active = bot && ["scheduled", "joining", "waiting_room", "in_call"].includes(bot.status);
+  const active = bot && ACTIVE.includes(bot.status);
   const choice = view.override === null ? "auto" : view.override ? "on" : "off";
 
   return (
     <Panel
       title="会議ボット"
-      action={bot ? <Badge tone={STATUS[bot.status].tone}>{STATUS[bot.status].label}</Badge> : <Badge>{view.wanted ? "開始の2時間前に予約します" : "入れません"}</Badge>}
+      action={bot ? <Badge tone={BOT_STATUS[bot.status].tone}>{BOT_STATUS[bot.status].label}</Badge> : <Badge>{view.wanted ? "開始の24時間前から予約します" : "入れません"}</Badge>}
     >
       <p className="mb-3 text-xs leading-relaxed text-ink-sub">
-        AI の記録ボットが Meet に入り、出席と定足数を見張ります。会議には何も話さず、知らせは専務の LINE に届きます。
+        AI の記録ボットが Meet に入り、出席を見張り、会議の後に発言者付きの文字起こしを作ります。会議には何も話さず、知らせは専務の LINE に届きます。
       </p>
       <div className="flex flex-wrap items-center gap-3">
         <label className="flex items-center gap-2 text-sm">
@@ -109,8 +94,28 @@ export default function MeetingBotPanel({ eventId }: { eventId: string }) {
           <dd>{fmtDateTime(bot.join_at)}</dd>
           {bot.joined_at && (<><dt className="text-ink-sub">参加</dt><dd>{fmtDateTime(bot.joined_at)}</dd></>)}
           {bot.left_at && (<><dt className="text-ink-sub">退出</dt><dd>{fmtDateTime(bot.left_at)}</dd></>)}
-          {bot.status === "failed" && bot.status_detail && (<><dt className="text-ink-sub">理由</dt><dd className="text-danger">{bot.status_detail}</dd></>)}
+          {(bot.status === "failed" || bot.status === "requested") && bot.status_detail && (<><dt className="text-ink-sub">理由</dt><dd className="text-danger">{bot.status_detail}</dd></>)}
+          {bot.transcript_status !== "none" && (
+            <>
+              <dt className="text-ink-sub">文字起こし</dt>
+              <dd className={bot.transcript_status === "failed" ? "text-danger" : ""}>
+                {TRANSCRIPT_STATUS[bot.transcript_status]}
+                {bot.transcript_status === "done" && `（${bot.utterance_count}発言）`}
+                {bot.transcript_status === "failed" && bot.transcript_detail && `（${bot.transcript_detail}）`}
+                {bot.transcript_status === "done" && (
+                  <Button size="sm" variant="ghost" className="ml-2" onClick={() => setShowTranscript(!showTranscript)}>
+                    {showTranscript ? "閉じる" : "見る"}
+                  </Button>
+                )}
+              </dd>
+            </>
+          )}
         </dl>
+      )}
+      {bot && showTranscript && (
+        <div className="mt-3">
+          <MeetingBotTranscript eventId={bot.event_id} />
+        </div>
       )}
     </Panel>
   );

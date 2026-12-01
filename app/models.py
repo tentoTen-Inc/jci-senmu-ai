@@ -528,9 +528,16 @@ class MeetingBotSetting(BaseModel):
     leave_after_alone_minutes: int = 5
     #: 業者に渡す追加の指定（例: ログインしたボットの設定）。業者の作成 API にそのまま足す
     create_options: dict = Field(default_factory=dict)
+    #: 会議の後に文字起こしを作るか（Recall.ai Transcription。1時間 0.15ドル）
+    transcribe: bool = True
+    #: 文字起こしの言語（Recall の language_code。auto で自動判定）
+    transcript_language: str = "ja"
+    #: 業者側に録音・文字起こしを残す時間（時間）。こちらに取り込んだ後は業者側に要らない
+    recording_retention_hours: int = 72
 
 
 class MeetingBotStatus(StrEnum):
+    requested = "requested"  # 業者に予約を頼んだが、まだ結果が分からない（ボット ID なし）
     scheduled = "scheduled"  # 予約した（まだ入っていない）
     joining = "joining"  # 入ろうとしている
     waiting_room = "waiting_room"  # 待合室で承認待ち
@@ -540,12 +547,30 @@ class MeetingBotStatus(StrEnum):
     cancelled = "cancelled"  # 予約を取り消した
 
 
+class TranscriptStatus(StrEnum):
+    none = "none"  # まだ作っていない（会議が終わっていない・作らない設定）
+    requested = "requested"  # 業者に文字起こしを頼んだ
+    done = "done"  # こちらに取り込んだ
+    failed = "failed"  # 作れなかった
+
+
 class MeetingBot(BaseModel):
-    """会議ごとの会議ボット（docs/meeting-bot-design.md §7。ID は event_id）。"""
+    """会議ごとの会議ボット（docs/meeting-bot-design.md §7。ID は event_id）。
+
+    管理画面の「URL で入れる（テスト）」で入れたボットは、会議（Event）が無いので
+    event_id を ``adhoc-...`` にして title と meeting_url を自分で持つ。
+    """
 
     event_id: str
     provider: str
-    bot_id: str
+    #: 業者のボット ID。予約を頼んだ直後（requested）は空
+    bot_id: str = ""
+    #: 予約の意図の ID。業者の Idempotency-Key に使い、通信が切れても二重に作らない
+    intent_id: str = ""
+    #: 管理画面の「URL で入れる（テスト）」で入れたボット
+    adhoc: bool = False
+    #: 表示名（adhoc のとき。会議があるときは会議の題名を使う）
+    title: str | None = None
     status: MeetingBotStatus = MeetingBotStatus.scheduled
     meeting_url: str
     #: 予約したときの会議の開始時刻（日時が変わったら予約し直すため）
@@ -559,11 +584,66 @@ class MeetingBot(BaseModel):
     status_detail: str | None = None
     #: 専務に知らせた状態（同じ知らせを二重に出さない）
     notified: list[str] = Field(default_factory=list)
+    #: 業者の録音（recording）の ID。会議が終わって録音ができたら入る
+    recording_id: str | None = None
+    #: 業者の文字起こしの ID と状態（§6）
+    transcript_id: str | None = None
+    transcript_status: TranscriptStatus = TranscriptStatus.none
+    transcript_detail: str | None = None
+    #: 取り込んだ発言の数（文字起こしの本文は meetingBotTranscripts に別に持つ）
+    utterance_count: int = 0
 
     @property
     def active(self) -> bool:
-        return self.status in (MeetingBotStatus.scheduled, MeetingBotStatus.joining,
-                               MeetingBotStatus.waiting_room, MeetingBotStatus.in_call)
+        return self.status in (MeetingBotStatus.requested, MeetingBotStatus.scheduled,
+                               MeetingBotStatus.joining, MeetingBotStatus.waiting_room,
+                               MeetingBotStatus.in_call)
+
+
+class Utterance(BaseModel):
+    """文字起こしの1発言（業者に依存しない形）。"""
+
+    speaker: str
+    #: 業者の参加者 ID（同じ名前の別人を見分ける）
+    participant_id: str | None = None
+    #: 録音の開始からの秒
+    start: float | None = None
+    end: float | None = None
+    text: str
+
+
+class MeetingBotTranscript(BaseModel):
+    """会議ボットの文字起こし（meetingBotTranscripts/{event_id}）。"""
+
+    event_id: str
+    transcript_id: str
+    language: str | None = None
+    utterances: list[Utterance] = Field(default_factory=list)
+    fetched_at: datetime
+
+
+class MeetingBotWebhookStatus(StrEnum):
+    pending = "pending"
+    done = "done"
+    failed = "failed"  # やり直しの上限に達した
+
+
+class MeetingBotWebhook(BaseModel):
+    """署名を確かめた業者の Webhook（受け取ったら先にここへ置き、後で処理する）。
+
+    ID は業者の webhook-id（再送は同じ ID で届くので、二重に処理しない）。
+    """
+
+    webhook_id: str
+    #: status（ワークスペースの Webhook）/ realtime（ボットごとのリアルタイムの受け口）
+    source: str
+    event: str
+    body: dict
+    received_at: datetime
+    status: MeetingBotWebhookStatus = MeetingBotWebhookStatus.pending
+    attempts: int = 0
+    last_error: str | None = None
+    processed_at: datetime | None = None
 
 
 class Settings(BaseModel):
