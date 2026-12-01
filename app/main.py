@@ -13,12 +13,14 @@
 - チャネルアクセストークン未設定でも Webhook は 200 を返し受信ログを残す（返信のみスキップ）。
 """
 import hmac
+import json
 import logging
 import os
+import time
 import urllib.parse
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from linebot.v3 import WebhookParser
@@ -84,6 +86,8 @@ from .line_messages import apply_postback, build_attendance_request
 from .link_api import public_router as liff_link_router
 from .link_api import router as link_router
 from .logging_setup import configure_logging
+from .meeting_bot import service as meeting_bot_service
+from .meeting_bot.provider import get_provider as get_meeting_bot_provider
 from .member_menu import build_menu, handle_member_text
 from .minutes_api import router as minutes_router
 from .notice_actions import ACTION_NOTICE_DONE, handle_done_postback
@@ -556,6 +560,13 @@ def tasks_tick():
         posts_result = {"error": "posts_failed"}
     gmail_result = _tick_gmail_import(repo, now)
     gcal_result = _tick_gcal(repo, now)
+    # 会議ボット: もうすぐ始まる会議のボットを予約（docs/meeting-bot-design.md §3.1）。
+    # カレンダーの取込の後に行う（取り込んだ日時の変更で予約し直すため）
+    try:
+        bot_result = meeting_bot_service.schedule_due(repo, now)
+    except Exception:  # noqa: BLE001 - tick 本体を止めない
+        logger.exception("会議ボットの予約に失敗しました")
+        bot_result = {"error": "meeting_bot_failed"}
     jobs = plan_reminders(repo, now)
     results = []
     for job in jobs:
@@ -610,7 +621,7 @@ def tasks_tick():
         "planned": len(jobs), "results": results, "gmail": gmail_result, "gcal": gcal_result,
         "lake": lake_result, "posts": posts_result, "proposals": proposals_result,
         "feedback": feedback_result, "proposal_notices": proposal_notice_result,
-        "menus": menus_result,
+        "menus": menus_result, "meeting_bot": bot_result,
     }
 
 
@@ -627,7 +638,66 @@ def tasks_relay():
     slot = f"relay:{now:%Y%m%d%H}{now.minute // 5:02d}"
     if not repo.claim_once(slot):
         return {"skipped": "already_ran", "slot": slot}
-    return relay.process(repo, now)
+    result = relay.process(repo, now)
+    # 5分おきの処理に相乗りして、会議ボットの上限時間を見る（docs/meeting-bot-design.md §3.3）。
+    # Webhook の受信箱に残った分（応答の後ろの処理の取りこぼし・業者の一時障害）も拾い直す
+    try:
+        result["meeting_bot"] = {
+            **meeting_bot_service.enforce_limits(repo, now),
+            "webhooks": meeting_bot_service.process_pending(repo, now),
+        }
+    except Exception:  # noqa: BLE001 - 周知の転送を止めない
+        logger.exception("会議ボットの上限・受信箱の確認に失敗しました")
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# 会議ボットの Webhook（docs/meeting-bot-design.md §8.1。公開・署名で照合）
+#   1) 受け取ったままの本文で業者の署名を確かめる（合わなければ 401、何もしない）
+#   2) 受信箱（Firestore）に置く。同じ webhook-id の再送は置かない
+#   3) すぐ 200 を返し、処理は応答の後ろで行う。取りこぼし・失敗は5分おきの処理が拾い直す
+# ログには webhook-id・イベント名・照合の結果だけを出す（本文・署名・ヘッダは出さない）
+# --------------------------------------------------------------------------- #
+async def _receive_bot_webhook(request: Request, source: str,
+                               background: BackgroundTasks) -> Response:
+    repo = get_repo()
+    provider = get_meeting_bot_provider(repo.get_settings().meeting_bot.provider)
+    raw = await request.body()
+    headers = dict(request.headers)
+    if not provider.verify_request(headers, raw, time.time()):
+        logger.warning("会議ボットの Webhook の署名が合いません: source=%s", source)
+        return JSONResponse(status_code=401, content={"detail": "invalid signature"})
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "invalid json"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"detail": "invalid body"})
+    webhook_id = headers.get("webhook-id") or headers.get("svix-id") or ""
+    now = datetime.now()
+    hook = await run_in_threadpool(meeting_bot_service.receive_webhook, repo, source=source,
+                                   webhook_id=webhook_id, body=body, now=now)
+    logger.info("会議ボットの Webhook を受け取りました: source=%s id=%s event=%s new=%s",
+                source, webhook_id, body.get("event"), hook is not None)
+    if hook is not None:
+        background.add_task(meeting_bot_service.process_webhook, repo, hook, now)
+    return JSONResponse({"ok": True, "duplicate": hook is None})
+
+
+@app.post("/webhooks/meeting-bot/status")
+async def meeting_bot_status_webhook(request: Request, background: BackgroundTasks):
+    """業者のワークスペースの Webhook（ボットの状態・録音・文字起こしの変化）。"""
+    return await _receive_bot_webhook(request, "status", background)
+
+
+@app.post("/webhooks/meeting-bot/rt/{token}")
+async def meeting_bot_realtime_webhook(token: str, request: Request,
+                                       background: BackgroundTasks):
+    """ボットごとのリアルタイムの受け口（入退室）。URL のトークンと業者の署名の両方で照合する。"""
+    expected = meeting_bot_service.webhook_token()
+    if not expected or not hmac.compare_digest(token, expected):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    return await _receive_bot_webhook(request, "realtime", background)
 
 
 @app.get("/files/{token}")

@@ -30,6 +30,10 @@ from .models import (
     LineGroup,
     LinkRequest,
     LinkState,
+    MeetingBot,
+    MeetingBotTranscript,
+    MeetingBotWebhook,
+    MeetingBotWebhookStatus,
     MeetingDispatch,
     MeetingMinutes,
     Member,
@@ -184,6 +188,18 @@ class Repository(Protocol):
 
     # --- 議事録 ---
     def save_minutes(self, minutes: MeetingMinutes) -> None: ...
+    def save_meeting_bot(self, bot: MeetingBot) -> None: ...
+    def get_meeting_bot(self, event_id: str) -> MeetingBot | None: ...
+    def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None: ...
+    def list_meeting_bots(self) -> list[MeetingBot]: ...
+    def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None: ...
+    def get_meeting_bot_transcript(self, event_id: str) -> MeetingBotTranscript | None: ...
+    def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
+        """署名を確かめた Webhook を置く。同じ webhook-id が既にあれば置かずに False。"""
+        ...
+
+    def save_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> None: ...
+    def list_pending_meeting_bot_webhooks(self, limit: int = 50) -> list[MeetingBotWebhook]: ...
     def get_minutes(self, event_id: str) -> MeetingMinutes | None: ...
 
 
@@ -207,6 +223,9 @@ class InMemoryRepository:
         self._notice_templates: dict[str, NoticeTemplate] = {}
         self._dispatches: dict[str, MeetingDispatch] = {}
         self._minutes: dict[str, MeetingMinutes] = {}
+        self._meeting_bots: dict[str, MeetingBot] = {}
+        self._meeting_bot_transcripts: dict[str, MeetingBotTranscript] = {}
+        self._meeting_bot_webhooks: dict[str, MeetingBotWebhook] = {}
         self._doc_turns: dict[str, list[DocTurn]] = {}
         self._doc_edits: dict[tuple[str, str], DocEdit] = {}
         self._proposal_creates: dict[str, PendingProposalCreate] = {}
@@ -599,6 +618,44 @@ class InMemoryRepository:
     # --- 議事録 ---
     def save_minutes(self, minutes: MeetingMinutes) -> None:
         self._minutes[minutes.event_id] = minutes.model_copy(deep=True)
+
+    def save_meeting_bot(self, bot: MeetingBot) -> None:
+        self._meeting_bots[bot.event_id] = bot.model_copy(deep=True)
+
+    def get_meeting_bot(self, event_id: str) -> MeetingBot | None:
+        bot = self._meeting_bots.get(event_id)
+        return bot.model_copy(deep=True) if bot else None
+
+    def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None:
+        for bot in self._meeting_bots.values():
+            if bot.bot_id == bot_id:
+                return bot.model_copy(deep=True)
+        return None
+
+    def list_meeting_bots(self) -> list[MeetingBot]:
+        return [b.model_copy(deep=True) for b in self._meeting_bots.values()]
+
+    def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None:
+        self._meeting_bot_transcripts[transcript.event_id] = transcript.model_copy(deep=True)
+
+    def get_meeting_bot_transcript(self, event_id: str) -> MeetingBotTranscript | None:
+        item = self._meeting_bot_transcripts.get(event_id)
+        return item.model_copy(deep=True) if item else None
+
+    def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
+        if hook.webhook_id in self._meeting_bot_webhooks:
+            return False
+        self._meeting_bot_webhooks[hook.webhook_id] = hook.model_copy(deep=True)
+        return True
+
+    def save_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> None:
+        self._meeting_bot_webhooks[hook.webhook_id] = hook.model_copy(deep=True)
+
+    def list_pending_meeting_bot_webhooks(self, limit: int = 50) -> list[MeetingBotWebhook]:
+        items = sorted((h for h in self._meeting_bot_webhooks.values()
+                        if h.status == MeetingBotWebhookStatus.pending),
+                       key=lambda h: h.received_at)
+        return [h.model_copy(deep=True) for h in items[:limit]]
 
     def get_minutes(self, event_id: str) -> MeetingMinutes | None:
         item = self._minutes.get(event_id)

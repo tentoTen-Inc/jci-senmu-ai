@@ -29,6 +29,10 @@ from .models import (
     LineGroup,
     LinkRequest,
     LinkState,
+    MeetingBot,
+    MeetingBotTranscript,
+    MeetingBotWebhook,
+    MeetingBotWebhookStatus,
     MeetingDispatch,
     MeetingMinutes,
     Member,
@@ -80,6 +84,9 @@ FEEDBACK_DIGEST_DOC = "feedbackDigest"  # settings コレクション内の傾�
 COL_NOTICE_TEMPLATES = "noticeTemplates"  # 通知テンプレート（docs/meeting-notice-design.md）
 COL_DISPATCHES = "meetingDispatches"  # 会議の配信物
 COL_MINUTES = "meetingMinutes"  # 会議の議事録（docs/meeting-minutes-design.md §8）
+COL_MEETING_BOTS = "meetingBots"  # 会議ボット（docs/meeting-bot-design.md §7）
+COL_MEETING_BOT_TRANSCRIPTS = "meetingBotTranscripts"  # 会議ボットの文字起こし（§6）
+COL_MEETING_BOT_WEBHOOKS = "meetingBotWebhooks"  # 業者の Webhook の受信箱（§8.1）
 COL_LINE_EVENT_CLAIMS = "lineEventClaims"  # TTL（expire_at）で自動削除
 LINE_EVENT_CLAIM_TTL = timedelta(days=7)  # LINE の再送・Pub/Sub の保持（7日）より長く
 SETTINGS_DOC = "global"
@@ -556,6 +563,52 @@ class FirestoreRepository:
                 for d in self._db.collection(COL_DISPATCHES).stream()]
 
     # --- 議事録 ---
+    def save_meeting_bot(self, bot: MeetingBot) -> None:
+        self._db.collection(COL_MEETING_BOTS).document(bot.event_id).set(bot.model_dump(mode="json"))
+
+    def get_meeting_bot(self, event_id: str) -> MeetingBot | None:
+        snap = self._db.collection(COL_MEETING_BOTS).document(event_id).get()
+        return MeetingBot.model_validate(snap.to_dict()) if snap.exists else None
+
+    def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None:
+        query = self._db.collection(COL_MEETING_BOTS).where("bot_id", "==", bot_id).limit(1)
+        for snap in query.stream():
+            return MeetingBot.model_validate(snap.to_dict())
+        return None
+
+    def list_meeting_bots(self) -> list[MeetingBot]:
+        return [MeetingBot.model_validate(d.to_dict())
+                for d in self._db.collection(COL_MEETING_BOTS).stream()]
+
+    def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None:
+        self._db.collection(COL_MEETING_BOT_TRANSCRIPTS).document(transcript.event_id).set(
+            transcript.model_dump(mode="json"))
+
+    def get_meeting_bot_transcript(self, event_id: str) -> MeetingBotTranscript | None:
+        snap = self._db.collection(COL_MEETING_BOT_TRANSCRIPTS).document(event_id).get()
+        return MeetingBotTranscript.model_validate(snap.to_dict()) if snap.exists else None
+
+    def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
+        from google.api_core.exceptions import Conflict  # AlreadyExists の親
+
+        try:
+            # create は「無ければ作る」を原子的に行う（再送が同時に届いても片方だけ）
+            self._db.collection(COL_MEETING_BOT_WEBHOOKS).document(hook.webhook_id).create(
+                hook.model_dump(mode="json"))
+        except Conflict:
+            return False
+        return True
+
+    def save_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> None:
+        self._db.collection(COL_MEETING_BOT_WEBHOOKS).document(hook.webhook_id).set(
+            hook.model_dump(mode="json"))
+
+    def list_pending_meeting_bot_webhooks(self, limit: int = 50) -> list[MeetingBotWebhook]:
+        query = (self._db.collection(COL_MEETING_BOT_WEBHOOKS)
+                 .where("status", "==", MeetingBotWebhookStatus.pending.value).limit(limit))
+        items = [MeetingBotWebhook.model_validate(d.to_dict()) for d in query.stream()]
+        return sorted(items, key=lambda h: h.received_at)
+
     def save_minutes(self, minutes: MeetingMinutes) -> None:
         self._db.collection(COL_MINUTES).document(minutes.event_id).set(
             minutes.model_dump(mode="json")

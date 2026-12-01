@@ -28,6 +28,9 @@
 | `GMAIL_OAUTH_CLIENT_ID` | `gmail-oauth-client-id` | 対外連絡メールの取込・議案の送信（LOM 公式 Gmail の OAuth） | 対外連絡を使う場合 |
 | `GMAIL_OAUTH_CLIENT_SECRET` | `gmail-oauth-client-secret` | 同上 | 同上 |
 | `GMAIL_OAUTH_REFRESH_TOKEN` | `gmail-oauth-refresh-token` | 同上（`scripts/gmail_oauth_setup.py` で取得） | 同上 |
+| `RECALL_API_KEY` | `meeting-bot-api-key` | 会議ボットの業者（Recall.ai）の REST API キー。`RECALL_REGION` と同じリージョンのもの | 会議ボットを使う場合 |
+| `RECALL_WEBHOOK_VERIFICATION_SECRET` | `meeting-bot-webhook-secret` | Recall のワークスペースの照合用の秘密（`whsec_...`）。Recall からの Webhook・リアルタイムの受け口の署名を確かめる | 同上 |
+| `MEETING_BOT_WEBHOOK_TOKEN` | `meeting-bot-webhook-token` | ボットごとのリアルタイムの受け口の URL に入れる推測されにくい文字列（`scripts/setup_meeting_bot.sh` が作る）。署名に加えた二重の鍵 | 同上 |
 
 ---
 
@@ -81,6 +84,16 @@ Google Workspace を読み書きするとき、実行用の `app-runtime` が権
 | `LLM_PRICE_INPUT_USD_PER_1M` | （モデル別の既定単価） | 管理画面の「当月コスト」の概算に使う入力単価（USD / 100 万トークン） |
 | `LLM_PRICE_OUTPUT_USD_PER_1M` | （同上） | 同、出力単価 |
 | `INFRA_MONTHLY_USD` | `0` | 同、Cloud Run などの固定費の月額概算（USD） |
+
+### 会議ボット（docs/meeting-bot-design.md）
+
+| 名前 | 既定値 | 説明 |
+|---|---|---|
+| `RECALL_REGION` | `ap-northeast-1` | Recall のワークスペースのリージョン（`us-east-1`・`us-west-2`・`eu-central-1`・`ap-northeast-1`）。API キー・照合用の秘密・Webhook はすべてこのリージョンのものを使う |
+
+Recall の管理画面（同じリージョン）の Webhooks に、公開サービスの `PUBLIC_BASE_URL` + `/webhooks/meeting-bot/status` を登録し、
+次のイベントを購読する: `bot.*`（状態の変化）、`recording.done`、`recording.failed`、`transcript.done`、`transcript.failed`。
+管理画面の「設定 › 会議ボットの状態」で、足りない設定の名前を確かめられる（値は表示しない）。
 
 ### LINE
 

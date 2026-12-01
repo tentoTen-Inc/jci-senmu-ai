@@ -1,6 +1,6 @@
 # 会議ボット（AI 司会の段階1：聞くだけ）詳細設計書 v0.1
 
-最終更新: 2026-12-01
+最終更新: 2026-12-01（v0.2: Recall の公式資料と突き合わせて §3・§6〜§8・§10・§11 を更新）
 前提: 会議の Meet と自動録画 `docs/calendar-design.md` §4.5、出欠と定足数（F4-5）`app/attendance.py`、
 議事録 `docs/meeting-minutes-design.md`、専務への通知 `app/sed_notice.py`、配信のガードレール `docs/external-notice-design.md`
 
@@ -41,16 +41,17 @@
 ```
 [管理画面] 会議（Event）に Meet があり、対象の種類なら「ボットを入れる」が既定でオン
      │
-     │ /tasks/tick（毎時）が、2時間以内に始まる会議のボットを予約（Recall の join_at = 開始の3分前）
+     │ /tasks/tick（毎時）が、24時間以内に始まる会議のボットを予約（Recall の join_at = 開始の3分前）
      ▼
 [Recall.ai の会議ボット] ── Meet に参加（表示名「専務AI（記録）」など）
-     │ リアルタイムに Webhook で送る
-     │   participant_events.join / leave（入退室）
-     │   transcript.data（確定した発言。発言者の情報付き）
+     │ ボットごとのリアルタイムの受け口へ: participant_events.join / leave（入退室）
+     │ ワークスペースの Webhook へ: bot.*（状態）、recording.done、transcript.done など
      ▼
-[agent サービス] /webhooks/meeting-bot/{token}
-     ├ 入退室 → 参加者を会員に結び付ける → 出席している理事を数える → 定足数を判定
-     ├ 発言 → 会議の文字起こしとして保存 → 「第N号議案」などから今の議題を推定
+[agent サービス] /webhooks/meeting-bot/rt/{token}・/webhooks/meeting-bot/status
+     │ 署名を確かめる → 受信箱に置く → すぐ 200 → 応答の後ろで処理（取りこぼしは5分おきに拾い直す）
+     ├ 状態 → 待合室・入れない・承認されず退出を専務に LINE
+     ├ 入退室 → 参加者を会員に結び付ける → 出席している理事を数える → 定足数を判定（M-2）
+     ├ 録音ができた → Recall に文字起こし（日本語）を頼む → できたら取り込んで保存
      └ 変化があれば専務に LINE（定足数を欠いた／戻った、持ち時間の残り2分、ボットが入れない）
      ▼
 [管理画面「会議 › 進行」] 出席者・定足数・今の議題と残り時間・文字起こしを表示
@@ -66,10 +67,29 @@
 ### 3.1 対象と予約
 - 対象: `Event.meet_url` があり、種類が設定の「ボットを入れる会議の種類」（既定: 理事会・五役会）に入る会議。
   会議ごとに `Event.meeting_bot`（既定は種類から決まる。管理画面で切替）でオン・オフできる。
-- 予約: `/tasks/tick`（毎時）で、開始が2時間以内でまだ予約していない会議について、
-  Recall の Create Bot を `join_at = 開始の3分前` で呼ぶ。冪等キーは `event_id`（再試行でボットが2つ入らない）。
+- 予約: `/tasks/tick`（毎時、8〜21時）で、開始が24時間以内でまだ予約していない会議について、
+  Recall の Create Bot を `join_at = 開始の3分前` で呼ぶ。Recall は10分より先の予約なら必ず時間どおりに入れる
+  （直前の依頼は空きのボットの取り合いになり、`507` で断られることがある）。tick が夜は動かないので、翌朝の会議も前の晩に予約できる24時間にした。
+- 二重に入れない: 会議ごとに1件（ID は `event_id`）。業者に頼む前に「予約の意図」（`status=requested`・`intent_id`）を記録し、
+  `intent_id` を Recall の `Idempotency-Key` に付けて頼む。通信が切れて結果が分からないときは `requested` のまま残し、
+  次の tick で同じキーで頼み直す（作られていれば同じボット ID が返る）。Recall が冪等キーを覚えている1時間を過ぎたら、
+  作り直さずに失敗として専務に確かめてもらう。
+- Recall への要求は `429`（`Retry-After` に従う）・`503`・`507` などを、待ち時間に揺らぎを足してやり直す。
 - 会議の日時が変わったら、予約を取り消して作り直す（カレンダー同期の更新時に確認）。
 - 管理画面から「いますぐ入れる」もできる（予定外の延長・臨時の会議）。
+- 管理画面「設定 › 会議ボットの状態」の **URL で入れる（テスト）** は、会議の予定が無い会議に URL でボットを入れる確かめ用の入口。
+  本番の入れ方は会議の予定からの予約で、URL を1件ずつ入れる運用にはしない。
+
+### 3.1.1 カレンダーとの関係（Recall のカレンダー連携は使わない）
+会議の予定は、すでに LOM の Google カレンダーと同期している会議データ（Event, `docs/calendar-design.md`）から取る。
+Recall にもカレンダー連携（Calendar V2: Recall が Google カレンダーに OAuth で繋ぎ、予定の同期も持つ）があるが、使わない。
+- LOM のカレンダー全体（会議以外の予定も含む）を海外の業者に渡さない。
+- カレンダーの認証・同期の仕組みが2つになると、どちらが正しいか分からなくなる。
+- 録音してよい会議の決まり（オプトイン）は「設定の会議の種類」＋「会議ごとの入れる／入れない」で、すでにアプリにある。
+
+**他の LOM で会議データとカレンダーの同期を使わない場合の次の手**: Recall の Calendar V2 で LOM の Google カレンダーを繋ぎ、
+同じ決まり（会議の種類・会議ごとのオン）に合う予定にだけ Schedule Bot For Calendar Event でボットを付ける。
+その場合も、カレンダーを繋いだだけで全部の予定に入れないこと（予定の同期と録音の許可は別）。
 
 ### 3.2 Meet に入れてもらう
 Meet の主催は LOM 公式の Google アカウント。ボットはゲストとして参加を申し込み、主催者側が承認しないと入れない。
@@ -82,6 +102,7 @@ Meet の主催は LOM 公式の Google アカウント。ボットはゲスト�
 
 ### 3.3 退出と上限
 - 最後の人間の参加者が退出して5分たったら退出する（Recall の自動退出）。
+- 待合室で承認されずに時間切れで退出したときも専務に知らせる。
 - 1回の上限は4時間（費用の上限。設定で変える）。
 - 管理画面の「ボットを退出させる」でいつでも退出させられる（キルスイッチ）。
 
@@ -134,9 +155,15 @@ Recall の参加者の情報（表示名、ログインしていればメール�
 
 ## 6. 文字起こし
 
-- Recall の `transcript.data`（確定した発言）だけを保存する。途中の結果（partial）は使わない。
-- 発言者は Recall の参加者（§4.2 で会員に結び付けたもの）。会館の1台から話した発言は、その端末の名前になる。
-- 日本語の文字起こしの方式（Recall の自社方式、外部の音声認識、Meet の字幕）は §11 で比べて決める。
+- **会議の後に作る**（Recall.ai Transcription の `recallai_async`、`language_code: "ja"`。設定で変えられる）。
+  `recording.done` を受けたら Create Async Transcript を頼み（冪等キーは録音の ID）、`transcript.done` を受けたら
+  取り出して `meetingBotTranscripts/{event_id}` に保存する。Recall の API を定期的に問い合わせはしない。
+- リアルタイムの文字起こしは段階1では使わない。Recall の自社方式で日本語を扱えるのは `prioritize_accuracy` だけで、
+  リアルタイムの受け口でも3〜10分遅れて届く。会議の後の方式と精度は同じなので、議題の推定（M-3）で発言を会議中に使うときに改めて決める。
+- 話者は参加者ごとの音声で分ける（`diarization.use_separate_streams_when_available`）。Meet の参加者名がそのまま発言者になる。
+  会館の1台から話した発言は、その端末の名前になる。
+- 費用は 1時間 0.15ドル（会議ボットの 0.50ドルに加えて）。設定で作らないこともできる。
+- Recall の文字起こしの処理場所は、東京リージョンのワークスペースでも米国（オレゴン）（Recall の公表）。録音の保存は東京リージョン。
 - 会議後、議事録づくりで、録画からの書き起こしと突き合わせて話者を決める材料にする（meeting-minutes-design §5.1）。
 
 ---
@@ -145,25 +172,31 @@ Recall の参加者の情報（表示名、ログインしていればメール�
 
 | コレクション | 内容 |
 |---|---|
-| `meetingBots/{event_id}` | 業者・ボット ID・状態（予約／待機中／参加中／退出／失敗）・参加・退出の時刻・課金の分数 |
+| `meetingBots/{event_id}` | 業者・ボット ID・予約の意図（`intent_id`）・状態（確認中／予約／待機中／参加中／退出／失敗）・参加・退出の時刻・録音と文字起こしの ID と状態。URL で入れたボットは `event_id` が `adhoc-...` で、題名と URL を自分で持つ |
+| `meetingBotTranscripts/{event_id}` | 取り込んだ文字起こし（発言者・録音の開始からの秒・本文）。1件の文書にまとめる（4時間でも 1MB の上限に収まる） |
+| `meetingBotWebhooks/{webhook-id}` | 署名を確かめた業者の Webhook の受信箱（未処理／済み／失敗・やり直しの回数）。再送は同じ ID で届くので二重に処理しない |
 | `meetingBots/{event_id}/participants/{platform_id}` | 表示名・メール・結び付けた会員・入退室の履歴・手入力か |
-| `meetingBots/{event_id}/utterances/{id}` | 発言者・時刻・本文 |
 | `meetingBots/{event_id}/timeline/{id}` | 定足数の変化、議題の切り替え、知らせた内容（監査用） |
 | `meetingBotAliases/{表示名}` | 手で結び付けた表示名 → 会員 |
 | `Event.meeting_bot`, `Event.agenda_plan` | ボットを入れるか、進行表 |
 
-- 文字起こしは、議事録が確定してから90日で消す（設定で変える）。Recall 側は録画（動画）を作らない設定にし、
-  保存期間は最短にする（§11 で確かめる）。
+- 文字起こしは、議事録が確定してから90日で消す（設定で変える。M-4）。Recall 側の録音・文字起こしは
+  `recording_config.retention` の期限（既定 72時間。こちらに取り込むまでの余裕）で消させる。Recall の既定は無期限なので必ず指定する。
 
 ---
 
 ## 8. 受け口と API
 
 ### 8.1 Webhook（agent サービス・公開）
-`POST /webhooks/meeting-bot/{token}`
-- `token` は Secret Manager の値と照合する。Recall が署名を付けられる場合は署名も検証する。
-- 同じイベントの再送に備え、Recall のイベント ID で重複を捨てる。
-- 処理は短くし、重い処理（議題の推定・LINE の送信）は後ろに回す。
+- `POST /webhooks/meeting-bot/status`: Recall のワークスペースの Webhook（Recall の管理画面で登録）。
+  購読: `bot.*`、`recording.done`、`recording.failed`、`transcript.done`、`transcript.failed`。
+- `POST /webhooks/meeting-bot/rt/{token}`: ボットごとのリアルタイムの受け口（Create Bot の `realtime_endpoints` で渡す）。
+  購読: `participant_events.join` / `leave`。`token` は Secret Manager の値と照合する（署名に加えた二重の鍵）。
+- どちらも **受け取ったままの本文** で Recall の署名（`webhook-id`・`webhook-timestamp`・`webhook-signature`、
+  ワークスペースの照合用の秘密 `whsec_...` の HMAC-SHA256、時刻のずれは5分まで）を確かめ、合わなければ 401 で何もしない。
+- 確かめたら受信箱（`meetingBotWebhooks`）に置いて 200 を返し、処理は応答の後ろで行う。同じ `webhook-id` の再送は置かない。
+  処理に失敗した分・応答の後ろの処理が動かなかった分は、5分おきの `/tasks/relay` が拾い直す（5回で諦める）。
+- ログには `webhook-id`・イベント名・照合の結果だけを出す。本文・署名・ヘッダ・文字起こしは出さない。
 
 ### 8.2 管理 API（admin サービス・IAP）
 - `GET /api/events/{id}/bot` 状態・出席者・定足数・今の議題・直近の発言
@@ -172,10 +205,14 @@ Recall の参加者の情報（表示名、ログインしていればメール�
 - `POST /api/events/{id}/bot/room-attendees`（会館の出席者の追加・削除）
 - `POST /api/events/{id}/bot/agenda/next`（次の議題へ）
 - `PUT /api/events/{id}/agenda-plan`（進行表）
+- `GET /api/meeting-bot/status`（設定の状態。足りない設定の名前だけを返し、値は返さない）
+- `GET /api/meeting-bot/bots`（最近のボット）／`POST /api/meeting-bot/bots`（URL で入れる・テスト）
+- `GET /api/meeting-bot/bots/{id}`（状態と文字起こし）／`POST /api/meeting-bot/bots/{id}/leave`
 
 ### 8.3 業者の層
 `app/meeting_bot/provider.py` に、業者に依存しない操作を定める。
-`schedule(event) / leave(bot_id) / parse_webhook(body) -> list[BotEvent]`
+`schedule(..., intent_id) / cancel(bot_id) / leave(bot_id) / request_transcript(recording_id) /
+fetch_transcript(transcript_id) / verify_request(headers, body) / parse_webhook(body) -> list[BotEvent]`
 段階1は `RecallProvider` だけを実装する。Attendee は同じ形で後から足す。
 
 ---
@@ -198,7 +235,10 @@ Recall の参加者の情報（表示名、ログインしていればメール�
 - 使う／使わない、業者（Recall）、ボットの表示名、ボットを入れる会議の種類
 - 定足数の割合（既定 2/3）、「理事」とする役職
 - 退出とみなすまでの秒数（既定 60）、1回の上限時間（既定 4時間）、文字起こしの保存日数
-- 秘密の値（Recall の API キー、Webhook の照合用トークン）は Secret Manager（`meeting-bot-api-key`、`meeting-bot-webhook-token`）
+- 文字起こしを作るか・言語（既定 日本語）、業者に録音を残す時間（既定 72時間）
+- 秘密の値は Secret Manager: `meeting-bot-api-key`（Recall の REST API キー）、`meeting-bot-webhook-secret`
+  （Recall のワークスペースの照合用の秘密）、`meeting-bot-webhook-token`（リアルタイムの受け口の URL のトークン）。
+  リージョンは環境変数 `RECALL_REGION`（既定 `ap-northeast-1`。API キー・秘密・Webhook はすべて同じリージョン）。docs/configuration.md
 
 ### 10.2 費用
 - Recall の従量課金は、会議ボット 1時間 0.50ドル。文字起こしを Recall に頼むと 1時間 0.15ドルが加わる（2026年の公表値）。
@@ -208,7 +248,9 @@ Recall の参加者の情報（表示名、ログインしていればメール�
 ### 10.3 個人情報と同意
 - 会議の案内（meeting-notice-design のテンプレート）に「AI の記録ボットが参加し、発言を文字にします」と載せる。
 - ボットの表示名で AI だと分かるようにする。
-- Recall は海外の事業者。録画は作らず、保存期間を最短にする。文字起こしと出席の記録はこちらの Firestore に置く。
+- Recall は海外の事業者。ワークスペースは東京リージョン（録音は東京に保存。文字起こしの処理だけ米国）。
+  業者側の保存は期限付き（§7）にし、文字起こしと出席の記録はこちらの Firestore に置く。
+  Recall に渡すのは会議の URL と、こちらの ID（`event_id`・`intent_id`）だけ（業者側のメタデータは録音を消しても残るため）。
 - 内々の話（人事・入会候補など）は議事録と同じく、送る前に人が確認する（meeting-minutes-design §10）。
 - OSS として公開するとき、ボットのアカウント・API キー・Webhook の URL は各 LOM の設定に置き、リポジトリに含めない。
 
@@ -219,7 +261,8 @@ Recall の参加者の情報（表示名、ログインしていればメール�
 1. **日本語の文字起こし**: Recall の自社方式・外部の音声認識・Meet の字幕を、実際の会議の録音で比べる
    （正確さ・発言者の付き方・遅れ・費用）。Recall の低遅延モードは英語だけとの記載があるため、遅れも測る。
 2. **入室**: LOM 公式の個人 Gmail が主催する Meet に、ログインしたボットが招待客として待合室なしで入れるか。
-3. **データの置き場所**: Recall のリージョン（米国・欧州など）と、録画を作らない設定・保存期間の最短値。
+3. **データの置き場所**（確認済み）: 東京リージョン（ap-northeast-1）のワークスペースを使う。保存期間は `retention` で時間単位に指定できる。
+   既定では動画も作られる（業者側の期限で消える）。動画を作らない指定は、実際の会議で確かめてから `create_options` で足す。
 4. **Webhook の遅れ**: 入退室のイベントが何秒で届くか（定足数の知らせの即時性）。
 5. **表示名**: 会員が Meet に入るときの表示名の実態（ニックネーム・ローマ字・家族のアカウント）。
 
