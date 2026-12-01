@@ -80,9 +80,15 @@ def decide_send(
     *,
     now: datetime,
     settings: Settings,
+    urgent: bool = False,
 ) -> SendDecision:
+    """送ってよいか。urgent は会議中の運営者への急ぎの知らせ（会議ボットの定足数など）で、
+    静音時間と1日の上限を外す。停止スイッチ（kill_switch）は常に効く。
+    """
     if settings.kill_switch:
         return SendDecision(send=False, reason="kill_switch")
+    if urgent:
+        return SendDecision(send=True)
     if is_quiet_hours(now, settings):
         return SendDecision(
             send=False, reason="quiet_hours", defer_to=next_send_time(now, settings)

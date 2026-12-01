@@ -852,3 +852,123 @@ def leave_meeting_bot(event_id: str,
     write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.leave",
                 target=event_id)
     return get_meeting_bot(event_id)
+
+
+# --- 出席者と定足数（docs/meeting-bot-design.md §4・§9。「会議の進行」画面）---
+def _presence_error(e: Exception) -> HTTPException:
+    return HTTPException(status_code=404 if "見つかりません" in str(e) or "ありません" in str(e)
+                         else 400, detail=str(e))
+
+
+def _at(value: str | None, now: datetime) -> datetime:
+    """画面で入れた時刻（HH:MM）。空ならいま。先の時刻はいまにする。"""
+    if not value:
+        return now
+    try:
+        hh, mm = (int(x) for x in value.split(":", 1))
+        at = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="時刻は HH:MM で入れてください") from e
+    return min(at, now)
+
+
+def _live(event_id: str) -> dict:
+    from .meeting_bot import presence
+    repo = get_repo()
+    bot = repo.get_meeting_bot(event_id)
+    if bot is None:
+        raise HTTPException(status_code=404, detail="bot not found")
+    try:
+        view = presence.live_view(repo, event_id, datetime.now())
+    except presence.PresenceError as e:
+        raise _presence_error(e) from e
+    return {"bot": _bot_summary(repo, repo.get_meeting_bot(event_id) or bot), **view}
+
+
+@router.get("/meeting-bot/bots/{event_id}/live")
+def get_meeting_bot_live(event_id: str):
+    """会議の進行: 出席者・定足数。開いている間、画面が数秒おきに読む（判定と知らせも進む）。"""
+    return _live(event_id)
+
+
+class ParticipantAssign(BaseModel):
+    #: 結び付ける会員。None は「会員ではない」（来賓・LOM の公式アカウントなど）
+    member_id: str | None = None
+
+
+@router.put("/meeting-bot/bots/{event_id}/participants/{participant_id}")
+def put_meeting_bot_participant(event_id: str, participant_id: str, payload: ParticipantAssign,
+                                x_goog_authenticated_user_email: str | None = Header(default=None)):
+    from .meeting_bot import presence
+    repo = get_repo()
+    actor = _actor(x_goog_authenticated_user_email)
+    try:
+        presence.assign_member(repo, event_id, participant_id, payload.member_id, actor=actor,
+                               now=datetime.now())
+    except presence.PresenceError as e:
+        raise _presence_error(e) from e
+    write_audit(repo, actor=actor, action="meeting_bot.assign", target=event_id,
+                detail=f"participant={participant_id} member={payload.member_id}")
+    return _live(event_id)
+
+
+class RoomAttendee(BaseModel):
+    member_id: str
+    #: 入室の時刻（HH:MM）。空ならいま
+    at: str | None = None
+
+
+class RoomAttendeeLeave(BaseModel):
+    at: str | None = None
+
+
+@router.post("/meeting-bot/bots/{event_id}/room-attendees")
+def add_meeting_bot_room_attendee(event_id: str, payload: RoomAttendee,
+                                  x_goog_authenticated_user_email: str | None = Header(
+                                      default=None)):
+    """会館の出席者（Meet に入っていない人）を加える。"""
+    from .meeting_bot import presence
+    repo = get_repo()
+    now = datetime.now()
+    try:
+        presence.add_room_attendee(repo, event_id, payload.member_id, _at(payload.at, now), now)
+    except presence.PresenceError as e:
+        raise _presence_error(e) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.room_add",
+                target=event_id, detail=f"member={payload.member_id}")
+    return _live(event_id)
+
+
+@router.post("/meeting-bot/bots/{event_id}/room-attendees/{participant_id}/leave")
+def leave_meeting_bot_room_attendee(event_id: str, participant_id: str,
+                                    payload: RoomAttendeeLeave,
+                                    x_goog_authenticated_user_email: str | None = Header(
+                                        default=None)):
+    from .meeting_bot import presence
+    repo = get_repo()
+    now = datetime.now()
+    try:
+        presence.room_attendee_leave(repo, event_id, participant_id, _at(payload.at, now), now)
+    except presence.PresenceError as e:
+        raise _presence_error(e) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email),
+                action="meeting_bot.room_leave", target=event_id,
+                detail=f"participant={participant_id}")
+    return _live(event_id)
+
+
+@router.delete("/meeting-bot/bots/{event_id}/room-attendees/{participant_id}")
+def delete_meeting_bot_room_attendee(event_id: str, participant_id: str,
+                                     x_goog_authenticated_user_email: str | None = Header(
+                                         default=None)):
+    """間違えて加えた会館の出席者を消す。"""
+    from .meeting_bot import presence
+    repo = get_repo()
+    try:
+        presence.remove_room_attendee(repo, event_id, participant_id, datetime.now())
+    except presence.PresenceError as e:
+        raise _presence_error(e) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email),
+                action="meeting_bot.room_remove", target=event_id,
+                detail=f"participant={participant_id}")
+    return _live(event_id)

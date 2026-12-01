@@ -1,6 +1,7 @@
 // 設定「会議ボットの状態」: 業者の設定の確認、URL で入れる（テスト）、最近のボットと文字起こし
 // 本番の入れ方は会議の予定からの予約（docs/meeting-bot-design.md §3.1）。ここは確かめ・臨時の会議用
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import MeetingBotTranscript from "./MeetingBotTranscript";
 import { Badge, Button, ErrorNote, Field, Panel, fmtDateTime, useUi } from "./ui";
@@ -158,6 +159,11 @@ export default function MeetingBotConsole() {
                 <Button size="sm" variant="ghost" onClick={() => setOpen(open === b.event_id ? null : b.event_id)}>
                   {open === b.event_id ? "閉じる" : `文字起こし（${b.utterance_count}）`}
                 </Button>
+              )}
+              {(b.status === "in_call" || b.status === "waiting_room" || b.status === "joining" || b.status === "left") && (
+                <Link to={`/meeting-live?id=${encodeURIComponent(b.event_id)}`} className="rounded-full px-3 py-1 text-xs font-bold text-line-ink hover:bg-line-soft">
+                  出席を見る
+                </Link>
               )}
               {ACTIVE.includes(b.status) && (
                 <Button size="sm" variant="danger" onClick={() => leave(b)}>

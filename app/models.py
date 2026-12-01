@@ -534,6 +534,17 @@ class MeetingBotSetting(BaseModel):
     transcript_language: str = "ja"
     #: 業者側に録音・文字起こしを残す時間（時間）。こちらに取り込んだ後は業者側に要らない
     recording_retention_hours: int = 72
+    #: 定足数を見張る会議の種類（§4）。会議に定足数（Event.quorum）があれば種類を問わず見張る
+    quorum_event_types: list[str] = Field(default_factory=lambda: ["理事会"])
+    #: 議決に加わる「理事」として数える役職（会員の officer_role・委員会の役職のどちらかに一致）。
+    #: 監事・直前理事長・オブザーバーを数えるかは LOM の定款で決める
+    quorum_roles: list[str] = Field(
+        default_factory=lambda: ["理事長", "副理事長", "専務理事", "委員長"])
+    #: 定足数の割合（Event.quorum が無いとき「理事の人数 × 分子 / 分母」の切り上げ）
+    quorum_numerator: int = 2
+    quorum_denominator: int = 3
+    #: 退出してからこの秒数のうちに戻れば、退出しなかったものとして数える（回線の一時切断）
+    absence_grace_seconds: int = 60
 
 
 class MeetingBotStatus(StrEnum):
@@ -552,6 +563,33 @@ class TranscriptStatus(StrEnum):
     requested = "requested"  # 業者に文字起こしを頼んだ
     done = "done"  # こちらに取り込んだ
     failed = "failed"  # 作れなかった
+
+
+class QuorumLapse(BaseModel):
+    """定足数を欠いていた時間帯（§4.3）。"""
+
+    start: datetime
+    #: 戻った時刻。欠けたまま会議が終わった・いまも欠けているなら None
+    end: datetime | None = None
+    #: 欠けたときの出席者数と定足数
+    present: int
+    quorum: int
+    #: 欠けるきっかけになった退出者（会員 ID）。開始の時点で足りなかったときは None
+    left_member_id: str | None = None
+
+
+class QuorumSnapshot(BaseModel):
+    """定足数の判定の結果（その時点）。"""
+
+    #: 議決に加わる理事の人数（設定の役職から数える）
+    voting_total: int
+    quorum: int
+    #: いま出席している理事の人数（退出してから猶予の秒数のうちの人を含む）
+    present: int
+    #: 会議の開始前は None（まだ判定しない）
+    met: bool | None = None
+    lapses: list[QuorumLapse] = Field(default_factory=list)
+    computed_at: datetime
 
 
 class MeetingBot(BaseModel):
@@ -594,6 +632,8 @@ class MeetingBot(BaseModel):
     transcript_detail: str | None = None
     #: 取り込んだ発言の数（文字起こしの本文は meetingBotTranscripts に別に持つ）
     utterance_count: int = 0
+    #: 定足数の判定の最新（§4。入退室の記録から毎回数え直した結果。画面・議事録の材料）
+    quorum: QuorumSnapshot | None = None
 
     @property
     def active(self) -> bool:
@@ -622,6 +662,64 @@ class MeetingBotTranscript(BaseModel):
     language: str | None = None
     utterances: list[Utterance] = Field(default_factory=list)
     fetched_at: datetime
+
+
+class PresenceEvent(BaseModel):
+    """参加者の入室・退室（業者の時刻）。"""
+
+    at: datetime
+    #: join | leave
+    action: str
+
+
+class ParticipantMatch(StrEnum):
+    alias = "alias"  # 前に手で結び付けた表示名
+    email = "email"  # メールアドレスが会員の連絡先と一致
+    name = "name"  # 表示名が会員の氏名・ふりがなと一致
+    nickname = "nickname"  # 表示名が会員の呼び名（nicknames）と一致
+    romaji = "romaji"  # ローマ字の表示名が会員のふりがなと一致
+    surname = "surname"  # 表示名が会員の名字だけと一致（同じ名字の人がいないとき。確かめてもらう）
+    manual = "manual"  # 専務が管理画面で選んだ
+    none = "none"  # 分からない（管理画面で会員を選ぶ）
+
+
+class MeetingBotParticipant(BaseModel):
+    """会議の参加者（meetingBots/{event_id}/participants/{participant_id}。§4.2）。
+
+    Meet で抜けて入り直すと業者の参加者番号が変わることがあるので、Meet の固定の ID
+    （無ければ業者の番号）で同じ人を見分ける。会館の出席者（手入力）は room=True。
+    """
+
+    event_id: str
+    #: このアプリでの参加者の ID（Firestore の文書 ID。業者のキーを短くしたもの）
+    participant_id: str
+    #: 業者側で同じ人を見分けるキー（Meet の固定 ID・業者の番号・手入力は room:<会員 ID>）
+    key: str
+    #: 業者の参加者番号（入り直しで変わることがある）
+    platform_ids: list[str] = Field(default_factory=list)
+    name: str
+    email: str | None = None
+    is_host: bool = False
+    #: 結び付けた会員。None は会員でない・まだ分からない（match で区別）
+    member_id: str | None = None
+    match: ParticipantMatch = ParticipantMatch.none
+    #: 会館の出席者（専務が管理画面で追加した）
+    room: bool = False
+    events: list[PresenceEvent] = Field(default_factory=list)
+    updated_at: datetime
+
+
+class MeetingBotAlias(BaseModel):
+    """手で結び付けた表示名 → 会員（meetingBotAliases。次の会議から自動で結び付ける）。"""
+
+    #: 表示名を正規化したもの（空白・括弧の中・全角半角・かなの違いを除く）
+    name_key: str
+    #: 最後に結び付けたときの表示名（表示用）
+    display_name: str
+    #: None は「会員ではない」と決めた表示名（LOM の公式アカウント・来賓など）
+    member_id: str | None = None
+    updated_at: datetime
+    updated_by: str | None = None
 
 
 class MeetingBotWebhookStatus(StrEnum):

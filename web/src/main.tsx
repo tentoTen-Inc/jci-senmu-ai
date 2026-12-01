@@ -18,6 +18,7 @@ import Agent from "./pages/Agent";
 import SettingsPage from "./pages/Settings";
 import FeedbackPage from "./pages/Feedback";
 import NoticeTemplates from "./pages/NoticeTemplates";
+import MeetingLive from "./pages/MeetingLive";
 
 const router = createBrowserRouter(
   [
@@ -39,6 +40,7 @@ const router = createBrowserRouter(
         { path: "settings", element: <SettingsPage /> },
         { path: "feedback", element: <FeedbackPage /> },
         { path: "notice-templates", element: <NoticeTemplates /> },
+        { path: "meeting-live", element: <MeetingLive /> },
       ],
     },
   ],

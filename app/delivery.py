@@ -34,6 +34,7 @@ def execute_delivery(
     *,
     now: datetime,
     sender: Sender,
+    urgent: bool = False,
 ) -> DeliveryReport:
     settings = repo.get_settings()
     total_members = len(repo.list_members())
@@ -47,7 +48,7 @@ def execute_delivery(
 
     report = DeliveryReport()
     for member_id in job.targets:
-        decision = decide_send(repo, member_id, now=now, settings=settings)
+        decision = decide_send(repo, member_id, now=now, settings=settings, urgent=urgent)
         if not decision.send:
             _log(repo, job, member_id, body, DeliveryResult.blocked, decision.reason, now)
             if decision.reason == "quiet_hours":

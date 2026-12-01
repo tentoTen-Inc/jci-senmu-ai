@@ -250,6 +250,16 @@ gcloud scheduler jobs create http jci-relay --location "$REGION" \
   --headers "X-Admin-Token=$(gcloud secrets versions access latest --secret admin-api-secret)"
 ```
 
+会議ボット（`docs/meeting-bot-design.md`）で定足数を見張るなら、1分おきの `/tasks/meeting-bot` も登録します。
+会議中に理事が退出して60秒たったことに気づくための処理で、参加中のボットが無ければ何もしません。
+
+```bash
+gcloud scheduler jobs create http jci-meeting-bot --location "$REGION" \
+  --schedule "* 7-23 * * *" --time-zone Asia/Tokyo \
+  --uri "${URL}/tasks/meeting-bot" --http-method POST --attempt-deadline 60s \
+  --headers "X-Admin-Token=$(gcloud secrets versions access latest --secret admin-api-secret)"
+```
+
 ### 4-4. 自動デプロイ（任意）
 
 GitHub の `main` へのマージで両サービスへ自動デプロイするには、次を 1 回実行します。

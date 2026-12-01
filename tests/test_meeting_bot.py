@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.deps import set_repo
-from app.meeting_bot import recall
+from app.meeting_bot import presence, recall
 from app.meeting_bot import service as mbs
 from app.meeting_bot.provider import AmbiguousError, ProviderError, TranscriptResult
 from app.models import (
@@ -119,7 +119,12 @@ def repo():
 @pytest.fixture
 def sent(monkeypatch):
     out = []
-    monkeypatch.setattr(mbs, "notify_sed", lambda repo, text, now, kind: out.append(text) or True)
+
+    def fake_notify(repo, text, now, kind, urgent=False):
+        out.append(text)
+        return True
+    monkeypatch.setattr(mbs, "notify_sed", fake_notify)
+    monkeypatch.setattr(presence, "notify_sed", fake_notify)
     return out
 
 
