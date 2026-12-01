@@ -30,6 +30,7 @@ from .models import (
     LineGroup,
     LinkRequest,
     LinkState,
+    MeetingBot,
     MeetingDispatch,
     MeetingMinutes,
     Member,
@@ -184,6 +185,10 @@ class Repository(Protocol):
 
     # --- 議事録 ---
     def save_minutes(self, minutes: MeetingMinutes) -> None: ...
+    def save_meeting_bot(self, bot: MeetingBot) -> None: ...
+    def get_meeting_bot(self, event_id: str) -> MeetingBot | None: ...
+    def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None: ...
+    def list_meeting_bots(self) -> list[MeetingBot]: ...
     def get_minutes(self, event_id: str) -> MeetingMinutes | None: ...
 
 
@@ -207,6 +212,7 @@ class InMemoryRepository:
         self._notice_templates: dict[str, NoticeTemplate] = {}
         self._dispatches: dict[str, MeetingDispatch] = {}
         self._minutes: dict[str, MeetingMinutes] = {}
+        self._meeting_bots: dict[str, MeetingBot] = {}
         self._doc_turns: dict[str, list[DocTurn]] = {}
         self._doc_edits: dict[tuple[str, str], DocEdit] = {}
         self._proposal_creates: dict[str, PendingProposalCreate] = {}
@@ -599,6 +605,22 @@ class InMemoryRepository:
     # --- 議事録 ---
     def save_minutes(self, minutes: MeetingMinutes) -> None:
         self._minutes[minutes.event_id] = minutes.model_copy(deep=True)
+
+    def save_meeting_bot(self, bot: MeetingBot) -> None:
+        self._meeting_bots[bot.event_id] = bot.model_copy(deep=True)
+
+    def get_meeting_bot(self, event_id: str) -> MeetingBot | None:
+        bot = self._meeting_bots.get(event_id)
+        return bot.model_copy(deep=True) if bot else None
+
+    def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None:
+        for bot in self._meeting_bots.values():
+            if bot.bot_id == bot_id:
+                return bot.model_copy(deep=True)
+        return None
+
+    def list_meeting_bots(self) -> list[MeetingBot]:
+        return [b.model_copy(deep=True) for b in self._meeting_bots.values()]
 
     def get_minutes(self, event_id: str) -> MeetingMinutes | None:
         item = self._minutes.get(event_id)

@@ -13,8 +13,10 @@
 - チャネルアクセストークン未設定でも Webhook は 200 を返し受信ログを残す（返信のみスキップ）。
 """
 import hmac
+import json
 import logging
 import os
+import time
 import urllib.parse
 from datetime import datetime
 
@@ -84,6 +86,8 @@ from .line_messages import apply_postback, build_attendance_request
 from .link_api import public_router as liff_link_router
 from .link_api import router as link_router
 from .logging_setup import configure_logging
+from .meeting_bot import service as meeting_bot_service
+from .meeting_bot.provider import get_provider as get_meeting_bot_provider
 from .member_menu import build_menu, handle_member_text
 from .minutes_api import router as minutes_router
 from .notice_actions import ACTION_NOTICE_DONE, handle_done_postback
@@ -556,6 +560,13 @@ def tasks_tick():
         posts_result = {"error": "posts_failed"}
     gmail_result = _tick_gmail_import(repo, now)
     gcal_result = _tick_gcal(repo, now)
+    # 会議ボット: もうすぐ始まる会議のボットを予約（docs/meeting-bot-design.md §3.1）。
+    # カレンダーの取込の後に行う（取り込んだ日時の変更で予約し直すため）
+    try:
+        bot_result = meeting_bot_service.schedule_due(repo, now)
+    except Exception:  # noqa: BLE001 - tick 本体を止めない
+        logger.exception("会議ボットの予約に失敗しました")
+        bot_result = {"error": "meeting_bot_failed"}
     jobs = plan_reminders(repo, now)
     results = []
     for job in jobs:
@@ -610,7 +621,7 @@ def tasks_tick():
         "planned": len(jobs), "results": results, "gmail": gmail_result, "gcal": gcal_result,
         "lake": lake_result, "posts": posts_result, "proposals": proposals_result,
         "feedback": feedback_result, "proposal_notices": proposal_notice_result,
-        "menus": menus_result,
+        "menus": menus_result, "meeting_bot": bot_result,
     }
 
 
@@ -627,7 +638,57 @@ def tasks_relay():
     slot = f"relay:{now:%Y%m%d%H}{now.minute // 5:02d}"
     if not repo.claim_once(slot):
         return {"skipped": "already_ran", "slot": slot}
-    return relay.process(repo, now)
+    result = relay.process(repo, now)
+    # 5分おきの処理に相乗りして、会議ボットの上限時間を見る（docs/meeting-bot-design.md §3.3）
+    try:
+        result["meeting_bot"] = meeting_bot_service.enforce_limits(repo, now)
+    except Exception:  # noqa: BLE001 - 周知の転送を止めない
+        logger.exception("会議ボットの上限の確認に失敗しました")
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# 会議ボットの Webhook（docs/meeting-bot-design.md §8.1。公開・照合付き）
+# --------------------------------------------------------------------------- #
+def _apply_bot_webhook(body: dict) -> dict:
+    repo = get_repo()
+    setting = repo.get_settings().meeting_bot
+    try:
+        events = get_meeting_bot_provider(setting.provider).parse_webhook(body)
+    except Exception:  # noqa: BLE001 - 形の違う本文で 500 を返さない（業者が再送し続ける）
+        logger.exception("会議ボットの Webhook を読めませんでした")
+        return {"ok": True, "applied": 0}
+    fresh = [e for e in events if not e.event_id or repo.claim_once(f"mbot:{e.event_id}")]
+    result = meeting_bot_service.apply_events(repo, fresh, datetime.now())
+    return {"ok": True, "received": len(events), **result}
+
+
+@app.post("/webhooks/meeting-bot/status")
+async def meeting_bot_status_webhook(request: Request):
+    """業者のワークスペースの Webhook（ボットの状態の変化）。署名を確かめる。"""
+    secret = meeting_bot_service.webhook_secret()
+    raw = await request.body()
+    if not secret or not meeting_bot_service.verify_signature(
+            secret, dict(request.headers), raw, time.time()):
+        return JSONResponse(status_code=401, content={"detail": "invalid signature"})
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "invalid json"})
+    return _apply_bot_webhook(body)
+
+
+@app.post("/webhooks/meeting-bot/rt/{token}")
+async def meeting_bot_realtime_webhook(token: str, request: Request):
+    """ボットごとのリアルタイムの受け口（入退室・発言）。URL のトークンを照合する。"""
+    expected = meeting_bot_service.webhook_token()
+    if not expected or not hmac.compare_digest(token, expected):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "invalid json"})
+    return _apply_bot_webhook(body)
 
 
 @app.get("/files/{token}")

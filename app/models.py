@@ -275,6 +275,8 @@ class Event(BaseModel):
     # --- Meet（すべての予定に付けて自動録画, docs/calendar-design.md §4.5）---
     meet_url: str | None = None
     meet_auto_record: bool = False  # 自動録画をオンにできたか
+    #: 会議ボットを入れるか（docs/meeting-bot-design.md §3.1）。None は設定の会議の種類で決める
+    meeting_bot: bool | None = None
 
 
 class LineGroup(BaseModel):
@@ -505,6 +507,65 @@ class MinutesSetting(BaseModel):
     folder_id: str | None = None
 
 
+class MeetingBotSetting(BaseModel):
+    """会議ボットの設定（docs/meeting-bot-design.md §10.1）。"""
+
+    #: 使うか。既定は使わない（業者の API キーと Webhook を用意してからオンにする）
+    enabled: bool = False
+    #: 業者（段階1は recall だけ）
+    provider: str = "recall"
+    #: Meet に表示される名前。AI だと分かる名前にする
+    bot_name: str = "専務AI（記録）"
+    #: ボットを入れる会議の種類（Event.type）。会議ごとに Event.meeting_bot で上書きできる
+    event_types: list[str] = Field(default_factory=lambda: ["理事会", "五役会"])
+    #: 開始の何分前に入るか
+    join_lead_minutes: int = 3
+    #: 1回の上限（分）。超えたら退出させる（費用の上限）
+    max_minutes: int = 240
+    #: 待合室で待つ上限（分）。超えたらボットは諦めて退出する
+    waiting_room_minutes: int = 5
+    #: 最後の人が退出してから退出するまで（分）
+    leave_after_alone_minutes: int = 5
+    #: 業者に渡す追加の指定（例: ログインしたボットの設定）。業者の作成 API にそのまま足す
+    create_options: dict = Field(default_factory=dict)
+
+
+class MeetingBotStatus(StrEnum):
+    scheduled = "scheduled"  # 予約した（まだ入っていない）
+    joining = "joining"  # 入ろうとしている
+    waiting_room = "waiting_room"  # 待合室で承認待ち
+    in_call = "in_call"  # 参加中
+    left = "left"  # 退出した
+    failed = "failed"  # 入れなかった・異常終了
+    cancelled = "cancelled"  # 予約を取り消した
+
+
+class MeetingBot(BaseModel):
+    """会議ごとの会議ボット（docs/meeting-bot-design.md §7。ID は event_id）。"""
+
+    event_id: str
+    provider: str
+    bot_id: str
+    status: MeetingBotStatus = MeetingBotStatus.scheduled
+    meeting_url: str
+    #: 予約したときの会議の開始時刻（日時が変わったら予約し直すため）
+    event_start: datetime
+    join_at: datetime
+    created_at: datetime
+    updated_at: datetime
+    joined_at: datetime | None = None
+    left_at: datetime | None = None
+    #: 業者の状態コード・理由（失敗の原因の表示用）
+    status_detail: str | None = None
+    #: 専務に知らせた状態（同じ知らせを二重に出さない）
+    notified: list[str] = Field(default_factory=list)
+
+    @property
+    def active(self) -> bool:
+        return self.status in (MeetingBotStatus.scheduled, MeetingBotStatus.joining,
+                               MeetingBotStatus.waiting_room, MeetingBotStatus.in_call)
+
+
 class Settings(BaseModel):
     kill_switch: bool = False
     quiet_hours: QuietHours = Field(default_factory=QuietHours)
@@ -526,6 +587,8 @@ class Settings(BaseModel):
     email_style: EmailStyle = Field(default_factory=lambda: EmailStyle())
     #: 議事録（docs/meeting-minutes-design.md §9）
     minutes: MinutesSetting = Field(default_factory=lambda: MinutesSetting())
+    #: 会議ボット（docs/meeting-bot-design.md §10.1）
+    meeting_bot: MeetingBotSetting = Field(default_factory=lambda: MeetingBotSetting())
 
 
 class DeliveryJob(BaseModel):

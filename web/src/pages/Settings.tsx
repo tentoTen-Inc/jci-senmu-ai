@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
+import MeetingBotSettings, { type MeetingBotSetting } from "../components/MeetingBotSettings";
 import NoticeMailSettings, { type NoticeMailValue } from "../components/NoticeMailSettings";
 import {
   Badge,
@@ -22,6 +23,7 @@ type Settings = {
   quiet_hours: { enabled?: boolean; start: string; end: string; tz: string };
   rate_limit: { per_member_per_day: number; global_per_min: number };
   line_groups: Record<string, string>;
+  meeting_bot: MeetingBotSetting;
 } & NoticeMailValue;
 
 /** 日程調整などの既定の案内先にする LINE グループ（年度ごとに名前が変わる）。 */
@@ -408,6 +410,15 @@ export default function Settings() {
           </Button>
         </div>
       </Panel>
+
+      {/* ------------------------------------------------ 会議ボット */}
+      {settings.meeting_bot && (
+        <MeetingBotSettings
+          value={settings.meeting_bot}
+          saving={saving}
+          onSave={(v) => save({ meeting_bot: v }, "会議ボットの設定を保存しました")}
+        />
+      )}
 
       {/* ------------------------------------------------ 催促のタイミング */}
       <Panel

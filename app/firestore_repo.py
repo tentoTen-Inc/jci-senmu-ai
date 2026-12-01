@@ -29,6 +29,7 @@ from .models import (
     LineGroup,
     LinkRequest,
     LinkState,
+    MeetingBot,
     MeetingDispatch,
     MeetingMinutes,
     Member,
@@ -80,6 +81,7 @@ FEEDBACK_DIGEST_DOC = "feedbackDigest"  # settings コレクション内の傾�
 COL_NOTICE_TEMPLATES = "noticeTemplates"  # 通知テンプレート（docs/meeting-notice-design.md）
 COL_DISPATCHES = "meetingDispatches"  # 会議の配信物
 COL_MINUTES = "meetingMinutes"  # 会議の議事録（docs/meeting-minutes-design.md §8）
+COL_MEETING_BOTS = "meetingBots"  # 会議ボット（docs/meeting-bot-design.md §7）
 COL_LINE_EVENT_CLAIMS = "lineEventClaims"  # TTL（expire_at）で自動削除
 LINE_EVENT_CLAIM_TTL = timedelta(days=7)  # LINE の再送・Pub/Sub の保持（7日）より長く
 SETTINGS_DOC = "global"
@@ -556,6 +558,23 @@ class FirestoreRepository:
                 for d in self._db.collection(COL_DISPATCHES).stream()]
 
     # --- 議事録 ---
+    def save_meeting_bot(self, bot: MeetingBot) -> None:
+        self._db.collection(COL_MEETING_BOTS).document(bot.event_id).set(bot.model_dump(mode="json"))
+
+    def get_meeting_bot(self, event_id: str) -> MeetingBot | None:
+        snap = self._db.collection(COL_MEETING_BOTS).document(event_id).get()
+        return MeetingBot.model_validate(snap.to_dict()) if snap.exists else None
+
+    def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None:
+        query = self._db.collection(COL_MEETING_BOTS).where("bot_id", "==", bot_id).limit(1)
+        for snap in query.stream():
+            return MeetingBot.model_validate(snap.to_dict())
+        return None
+
+    def list_meeting_bots(self) -> list[MeetingBot]:
+        return [MeetingBot.model_validate(d.to_dict())
+                for d in self._db.collection(COL_MEETING_BOTS).stream()]
+
     def save_minutes(self, minutes: MeetingMinutes) -> None:
         self._db.collection(COL_MINUTES).document(minutes.event_id).set(
             minutes.model_dump(mode="json")

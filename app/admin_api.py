@@ -684,3 +684,83 @@ def create_invite(
         target=member_id,
     )
     return invite
+
+
+# --------------------------------------------------------------------------- #
+# 会議ボット（docs/meeting-bot-design.md §8.2）
+# --------------------------------------------------------------------------- #
+class MeetingBotToggle(BaseModel):
+    #: True=入れる / False=入れない / None=設定の会議の種類に従う
+    enabled: bool | None = None
+
+
+def _bot_view(event_id: str) -> dict:
+    from .meeting_bot import service as mbs
+    repo = get_repo()
+    event = repo.get_event(event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    setting = repo.get_settings().meeting_bot
+    bot = repo.get_meeting_bot(event_id)
+    return {
+        "event_id": event_id,
+        "setting_enabled": setting.enabled,
+        "override": event.meeting_bot,
+        "wanted": mbs.wants_bot(event, setting),
+        "has_meet": bool(event.meet_url),
+        "bot": bot.model_dump(mode="json") if bot else None,
+    }
+
+
+@router.get("/events/{event_id}/bot")
+def get_event_bot(event_id: str):
+    return _bot_view(event_id)
+
+
+@router.put("/events/{event_id}/bot")
+def put_event_bot(event_id: str, payload: MeetingBotToggle,
+                  x_goog_authenticated_user_email: str | None = Header(default=None)):
+    repo = get_repo()
+    event = repo.get_event(event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    event.meeting_bot = payload.enabled
+    repo.upsert_event(event)
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.toggle",
+                target=event_id, detail=f"enabled={payload.enabled}")
+    return _bot_view(event_id)
+
+
+@router.post("/events/{event_id}/bot/join")
+def join_event_bot(event_id: str,
+                   x_goog_authenticated_user_email: str | None = Header(default=None)):
+    from .meeting_bot import service as mbs
+    from .meeting_bot.provider import ProviderError
+    repo = get_repo()
+    event = repo.get_event(event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    try:
+        mbs.join_now(repo, event, datetime.now())
+    except ProviderError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.join",
+                target=event_id)
+    return _bot_view(event_id)
+
+
+@router.post("/events/{event_id}/bot/leave")
+def leave_event_bot(event_id: str,
+                    x_goog_authenticated_user_email: str | None = Header(default=None)):
+    from .meeting_bot import service as mbs
+    from .meeting_bot.provider import ProviderError
+    repo = get_repo()
+    if repo.get_event(event_id) is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    try:
+        mbs.leave(repo, event_id, datetime.now())
+    except ProviderError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    write_audit(repo, actor=_actor(x_goog_authenticated_user_email), action="meeting_bot.leave",
+                target=event_id)
+    return _bot_view(event_id)
