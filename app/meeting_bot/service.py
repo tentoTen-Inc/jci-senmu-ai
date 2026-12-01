@@ -269,8 +269,14 @@ def _title(repo: Repository, bot: MeetingBot) -> str:
 def _apply_status(repo: Repository, bot: MeetingBot, ev: BotEvent, now: datetime) -> bool:
     if bot.status in TERMINAL or ev.status is None:
         return False
+    # 業者は状態の Webhook を数秒のうちに続けて送るので、届く順・処理する順が前後する
+    # （本番で、待合室 → 参加中 → 録音中が逆順に処理され「待合室」に戻った）。
+    # 業者側の時刻で比べ、いまの状態より古い知らせでは戻さない
+    if ev.at is not None and bot.status_at is not None and ev.at < bot.status_at:
+        return False
     bot.status = ev.status
     bot.status_detail = ev.detail
+    bot.status_at = ev.at or bot.status_at
     bot.updated_at = now
     if ev.status == MeetingBotStatus.in_call and bot.joined_at is None:
         bot.joined_at = ev.at or now

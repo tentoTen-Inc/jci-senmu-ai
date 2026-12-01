@@ -719,3 +719,23 @@ def test_admin_status_lists_missing_names_only(repo, monkeypatch):
     assert data["missing"] == ["RECALL_WEBHOOK_VERIFICATION_SECRET", "PUBLIC_BASE_URL",
                                "meeting-bot-webhook-token"]
     assert "super-secret-key" not in res.text
+
+
+def test_status_events_out_of_order_do_not_regress(repo, sent):
+    """業者が数秒のうちに続けて送った状態が逆順に処理されても、新しい状態を保つ（本番で起きた）。"""
+    repo.upsert_event(_event("e1"))
+    p = FakeProvider()
+    mbs.join_now(repo, repo.get_event("e1"), T0, provider=p)
+    newer = _status_body("bot1", "in_call_recording", at="2026-12-08T09:43:43Z")
+    older = _status_body("bot1", "in_waiting_room", at="2026-12-08T09:43:39Z")
+    mbs.apply_events(repo, p.parse_webhook(newer), T0, p)
+    mbs.apply_events(repo, p.parse_webhook(older), T0, p)
+    bot = repo.get_meeting_bot("e1")
+    assert bot.status == MeetingBotStatus.in_call
+    assert bot.joined_at == datetime(2026, 12, 8, 18, 43, 43)
+    assert sent == []  # 古い「待合室」で承認の知らせを出さない
+    # 時刻の無い知らせは、届いた順に反映する（従来どおり）
+    ended = {"event": "bot.call_ended",
+             "data": {"bot": {"id": "bot1"}, "data": {"code": "call_ended"}}}
+    mbs.apply_events(repo, p.parse_webhook(ended), T0, p)
+    assert repo.get_meeting_bot("e1").status == MeetingBotStatus.left

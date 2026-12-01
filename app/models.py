@@ -582,6 +582,8 @@ class MeetingBot(BaseModel):
     left_at: datetime | None = None
     #: 業者の状態コード・理由（失敗の原因の表示用）
     status_detail: str | None = None
+    #: いまの状態になった業者側の時刻。Webhook は前後して届くので、これより古い状態の知らせは捨てる
+    status_at: datetime | None = None
     #: 専務に知らせた状態（同じ知らせを二重に出さない）
     notified: list[str] = Field(default_factory=list)
     #: 業者の録音（recording）の ID。会議が終わって録音ができたら入る
