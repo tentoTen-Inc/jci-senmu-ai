@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   CartesianGrid,
   Line,
@@ -81,6 +81,8 @@ type Policy = { policy_id: string; event_type: string; stages: { name: string }[
 
 // ---------------------------------------------------------------- 表示用の言葉
 const EVENT_TYPES = ["例会", "理事会", "五役会", "委員会", "総会", "行事", "対外", "個別"];
+/** 進行表（議題と持ち時間）を作れる会議の種類（docs/meeting-bot-design.md §5） */
+const AGENDA_TYPES = ["例会", "理事会", "五役会", "委員会", "総会"];
 const FISCAL_YEAR_HELP = "翌年度の予定のときだけ入力（カレンダーのタイトルに「27」などが付きます）";
 
 type Tone = "green" | "gray" | "red" | "amber" | "blue";
@@ -888,6 +890,21 @@ function DetailDrawer({
                 </Panel>
 
                 {event.status !== "cancelled" && <DispatchPanel eventId={event.event_id} />}
+                {event.status !== "cancelled" && AGENDA_TYPES.includes(event.type) && (
+                  <Panel title="会議の進行">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <p className="min-w-0 flex-1 text-xs leading-relaxed text-ink-sub">
+                        進行表（議題と持ち時間）を作ると、会議中に持ち時間の残りと超過を専務の LINE に知らせます。会議ボットがいれば、出席と定足数も同じ画面で見られます。
+                      </p>
+                      <Link
+                        to={`/meeting-live?id=${encodeURIComponent(event.event_id)}`}
+                        className="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-xs font-bold hover:bg-gray-200"
+                      >
+                        進行表・会議の進行を開く
+                      </Link>
+                    </div>
+                  </Panel>
+                )}
                 {event.status !== "cancelled" && <MeetingBotPanel eventId={event.event_id} />}
                 {/* 議事録は会議が始まった後から（当日の会議の後にも作れるように時刻で見る） */}
                 {event.status !== "cancelled" && new Date(event.datetime_start) <= new Date() && <MinutesPanel eventId={event.event_id} />}

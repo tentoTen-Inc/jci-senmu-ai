@@ -30,6 +30,7 @@ from .models import (
     LineGroup,
     LinkRequest,
     LinkState,
+    MeetingAgenda,
     MeetingBot,
     MeetingBotAlias,
     MeetingBotParticipant,
@@ -92,6 +93,7 @@ COL_MEETING_BOTS = "meetingBots"  # 会議ボット（docs/meeting-bot-design.md
 COL_MEETING_BOT_TRANSCRIPTS = "meetingBotTranscripts"  # 会議ボットの文字起こし（§6）
 COL_MEETING_BOT_WEBHOOKS = "meetingBotWebhooks"  # 業者の Webhook の受信箱（§8.1）
 COL_MEETING_BOT_ALIASES = "meetingBotAliases"  # 手で結び付けた表示名 → 会員（§4.2）
+COL_MEETING_AGENDAS = "meetingAgendas"  # 会議の進行表と議題の進み（meeting-bot-design §5）
 SUB_PARTICIPANTS = "participants"  # meetingBots/{event_id}/participants（§4.2）
 SUB_NOTICES = "notices"  # meetingBots/{event_id}/notices（知らせの印。二重に出さない）
 COL_LINE_EVENT_CLAIMS = "lineEventClaims"  # TTL（expire_at）で自動削除
@@ -678,6 +680,14 @@ class FirestoreRepository:
         # 定足数の欄だけを書く（同時に届いた状態の更新を古い値で上書きしない）
         self._db.collection(COL_MEETING_BOTS).document(event_id).update(
             {"quorum": snapshot.model_dump(mode="json")})
+
+    def get_meeting_agenda(self, event_id: str) -> MeetingAgenda | None:
+        snap = self._db.collection(COL_MEETING_AGENDAS).document(event_id).get()
+        return MeetingAgenda.model_validate(snap.to_dict()) if snap.exists else None
+
+    def save_meeting_agenda(self, agenda: MeetingAgenda) -> None:
+        self._db.collection(COL_MEETING_AGENDAS).document(agenda.event_id).set(
+            agenda.model_dump(mode="json"))
 
     def save_minutes(self, minutes: MeetingMinutes) -> None:
         self._db.collection(COL_MINUTES).document(minutes.event_id).set(

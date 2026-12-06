@@ -30,6 +30,7 @@ from .models import (
     LineGroup,
     LinkRequest,
     LinkState,
+    MeetingAgenda,
     MeetingBot,
     MeetingBotAlias,
     MeetingBotParticipant,
@@ -223,6 +224,9 @@ class Repository(Protocol):
     def save_meeting_bot_quorum(self, event_id: str, snapshot: QuorumSnapshot) -> None:
         """定足数の判定の結果だけを書く（ボットの状態の更新と取り合わない）。"""
         ...
+
+    def get_meeting_agenda(self, event_id: str) -> MeetingAgenda | None: ...
+    def save_meeting_agenda(self, agenda: MeetingAgenda) -> None: ...
     def get_minutes(self, event_id: str) -> MeetingMinutes | None: ...
 
 
@@ -252,6 +256,7 @@ class InMemoryRepository:
         self._meeting_bot_participants: dict[tuple[str, str], MeetingBotParticipant] = {}
         self._meeting_bot_aliases: dict[str, MeetingBotAlias] = {}
         self._meeting_bot_notices: set[tuple[str, str]] = set()
+        self._meeting_agendas: dict[str, MeetingAgenda] = {}
         self._doc_turns: dict[str, list[DocTurn]] = {}
         self._doc_edits: dict[tuple[str, str], DocEdit] = {}
         self._proposal_creates: dict[str, PendingProposalCreate] = {}
@@ -726,6 +731,13 @@ class InMemoryRepository:
         bot = self._meeting_bots.get(event_id)
         if bot is not None:
             bot.quorum = snapshot.model_copy(deep=True)
+
+    def get_meeting_agenda(self, event_id: str) -> MeetingAgenda | None:
+        item = self._meeting_agendas.get(event_id)
+        return item.model_copy(deep=True) if item else None
+
+    def save_meeting_agenda(self, agenda: MeetingAgenda) -> None:
+        self._meeting_agendas[agenda.event_id] = agenda.model_copy(deep=True)
 
     def get_minutes(self, event_id: str) -> MeetingMinutes | None:
         item = self._minutes.get(event_id)

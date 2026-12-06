@@ -250,7 +250,7 @@ gcloud scheduler jobs create http jci-relay --location "$REGION" \
   --headers "X-Admin-Token=$(gcloud secrets versions access latest --secret admin-api-secret)"
 ```
 
-会議ボット（`docs/meeting-bot-design.md`）で定足数を見張るなら、1分おきの `/tasks/meeting-bot` も登録します。
+会議ボット（`docs/meeting-bot-design.md`）で定足数や議題の持ち時間を見張るなら、1分おきの `/tasks/meeting-bot` も登録します。
 会議中に理事が退出して60秒たったことに気づくための処理で、参加中のボットが無ければ何もしません。
 
 ```bash

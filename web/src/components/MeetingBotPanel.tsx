@@ -74,7 +74,7 @@ export default function MeetingBotPanel({ eventId }: { eventId: string }) {
               to={`/meeting-live?id=${encodeURIComponent(bot.event_id)}`}
               className="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-xs font-bold hover:bg-gray-200"
             >
-              出席と定足数を見る
+              会議の進行を開く
             </Link>
           )}
           {!active || bot?.status === "scheduled" ? (
