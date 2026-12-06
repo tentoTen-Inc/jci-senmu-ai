@@ -1,8 +1,10 @@
-// 会議の進行（docs/meeting-bot-design.md §9）: 定足数・理事の出席・参加者と会員の結び付け・会館の出席者。
-// 会議中に専務が PC の別ウィンドウで開いておく。開いている間は数秒おきに読み直す（判定と知らせも進む）
+// 会議の進行（docs/meeting-bot-design.md §9）: 定足数・議題と残り時間・理事の出席・参加者と会員の結び付け・
+// 会館の出席者。会議中に専務が PC の別ウィンドウで開いておく。開いている間は数秒おきに読み直す（判定と知らせも進む）
+// 進行表は会議ボットが無くても使える（会館だけの会議・ボットの予約前の準備）
 import { useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
+import MeetingAgendaPanel, { type AgendaView } from "../components/MeetingAgendaPanel";
 import { ACTIVE, BOT_STATUS, type Bot } from "../components/MeetingBotConsole";
 import { Badge, Button, EmptyState, ErrorNote, Field, Loading, PageHeader, Panel, fmtDateTime, useUi } from "../components/ui";
 
@@ -68,6 +70,8 @@ export default function MeetingLive() {
   const eventId = params.get("id") ?? "";
   const { confirm, toast } = useUi();
   const [live, setLive] = useState<Live | null>(null);
+  const [noBot, setNoBot] = useState(false);
+  const [agenda, setAgenda] = useState<AgendaView | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [roomMember, setRoomMember] = useState("");
@@ -79,9 +83,13 @@ export default function MeetingLive() {
     api<Live>(`${path}/live`)
       .then((v) => {
         setLive(v);
+        setNoBot(false);
         setErr(null);
       })
-      .catch((e) => setErr(e.message));
+      .catch((e) => {
+        if (e.message === "bot not found") setNoBot(true);
+        else setErr(e.message);
+      });
   }, [eventId, path]);
   useEffect(load, [load]);
 
@@ -108,14 +116,13 @@ export default function MeetingLive() {
   }
 
   if (!eventId) return <EmptyState title="会議が選ばれていません">会議の画面の「会議ボット」から開いてください。</EmptyState>;
-  if (err && !live) return <ErrorNote>{err}</ErrorNote>;
-  if (!live) return <Loading />;
+  if (err && !live && !noBot) return <ErrorNote>{err}</ErrorNote>;
+  if (!live && !noBot) return <Loading />;
 
-  const { bot, quorum } = live;
-  const title = live.event?.title ?? bot.title;
-  const names = Object.fromEntries(live.members.map((m) => [m.member_id, m.name]));
-  const unknown = live.participants.filter((p) => !p.room && p.match === "none" && !p.member_id);
-  const roomIds = new Set(live.participants.filter((p) => p.room && p.state === "present").map((p) => p.member_id));
+  const event = live?.event ?? agenda?.event ?? null;
+  const title = event?.title ?? live?.bot.title ?? "会議の進行";
+  // URL で入れたボット（会議が無い）には進行表が無い
+  const showAgenda = !live?.bot.adhoc;
 
   return (
     <>
@@ -123,23 +130,76 @@ export default function MeetingLive() {
         title={title}
         description={
           <>
-            会議の進行（出席と定足数）
-            {live.event && ` ・ ${fmtDateTime(live.event.start)} 開始`}
-            {running && " ・ 開いている間、10秒ごとに更新します"}
+            会議の進行（議題・出席と定足数）
+            {event && ` ・ ${fmtDateTime(event.start)} 開始`}
+            {(running || (agenda?.saved && ["before", "estimated", "confirmed"].includes(agenda.mode))) && " ・ 開いている間、10秒ごとに更新します"}
           </>
         }
         actions={
           <>
-            <Badge tone={BOT_STATUS[bot.status].tone}>{BOT_STATUS[bot.status].label}</Badge>
-            <Button size="sm" variant="ghost" onClick={load}>
-              更新
-            </Button>
+            {live && <Badge tone={BOT_STATUS[live.bot.status].tone}>{BOT_STATUS[live.bot.status].label}</Badge>}
+            {live && (
+              <Button size="sm" variant="ghost" onClick={load}>
+                更新
+              </Button>
+            )}
           </>
         }
       />
       {err && <ErrorNote>読み直せませんでした（{err}）。表示は少し前のものです。</ErrorNote>}
 
-      <QuorumPanel live={live} names={names} />
+      {live && <QuorumPanel live={live} names={Object.fromEntries(live.members.map((m) => [m.member_id, m.name]))} />}
+      {showAgenda && <MeetingAgendaPanel eventId={eventId} onLoaded={setAgenda} />}
+      {live ? (
+        <Attendance live={live} busy={busy} running={running} run={run} roomMember={roomMember} setRoomMember={setRoomMember} roomAt={roomAt} setRoomAt={setRoomAt} confirm={confirm} />
+      ) : (
+        <Panel title="出席と定足数">
+          <p className="text-sm text-ink-sub">この会議には会議ボットがまだいません。ボットが予約されて会議に入ると、出席と定足数がここに出ます。</p>
+        </Panel>
+      )}
+
+      <p className="text-xs text-ink-faint">
+        {event ? (
+          <Link to={`/events?id=${encodeURIComponent(event.event_id)}`} className="underline">
+            会議の画面へ戻る
+          </Link>
+        ) : (
+          <Link to="/settings" className="underline">
+            設定へ戻る
+          </Link>
+        )}
+      </p>
+    </>
+  );
+}
+
+function Attendance({
+  live,
+  busy,
+  running,
+  run,
+  roomMember,
+  setRoomMember,
+  roomAt,
+  setRoomAt,
+  confirm,
+}: {
+  live: Live;
+  busy: boolean;
+  running: boolean;
+  run: (sub: string, init: RequestInit, done: string) => Promise<void>;
+  roomMember: string;
+  setRoomMember: (v: string) => void;
+  roomAt: string;
+  setRoomAt: (v: string) => void;
+  confirm: ReturnType<typeof useUi>["confirm"];
+}) {
+  const { quorum } = live;
+  const unknown = live.participants.filter((p) => !p.room && p.match === "none" && !p.member_id);
+  const roomIds = new Set(live.participants.filter((p) => p.room && p.state === "present").map((p) => p.member_id));
+
+  return (
+    <>
 
       <div className="grid gap-4 lg:grid-cols-2">
         {live.watches_quorum && (
@@ -276,18 +336,6 @@ export default function MeetingLive() {
         </div>
         {!running && <p className="mt-2 text-xs text-ink-faint">ボットが会議にいる間だけ加えられます。</p>}
       </Panel>
-
-      <p className="text-xs text-ink-faint">
-        {live.event ? (
-          <Link to={`/events?id=${encodeURIComponent(live.event.event_id)}`} className="underline">
-            会議の画面へ戻る
-          </Link>
-        ) : (
-          <Link to="/settings" className="underline">
-            設定へ戻る
-          </Link>
-        )}
-      </p>
     </>
   );
 }

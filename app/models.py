@@ -507,6 +507,13 @@ class MinutesSetting(BaseModel):
     folder_id: str | None = None
 
 
+class AgendaPreset(BaseModel):
+    """進行表の下書きに置く決まった議題（開会・閉会など）。"""
+
+    title: str
+    minutes: int = 5
+
+
 class MeetingBotSetting(BaseModel):
     """会議ボットの設定（docs/meeting-bot-design.md §10.1）。"""
 
@@ -545,6 +552,16 @@ class MeetingBotSetting(BaseModel):
     quorum_denominator: int = 3
     #: 退出してからこの秒数のうちに戻れば、退出しなかったものとして数える（回線の一時切断）
     absence_grace_seconds: int = 60
+    #: 時間の見張り（§5）: 議題の持ち時間の残りが何分になったら知らせるか。
+    #: 0 なら残りの知らせを出さない（超過の知らせは出す）
+    agenda_warn_minutes: int = 2
+    #: 議案台帳から進行表を下書きするときの、議案1件の持ち時間（分）
+    agenda_proposal_minutes: int = 10
+    #: 下書きで議案の前・後に置く議題（題名と持ち時間）。会議ごとに画面で直せる
+    agenda_opening: list[AgendaPreset] = Field(
+        default_factory=lambda: [AgendaPreset(title="開会", minutes=5)])
+    agenda_closing: list[AgendaPreset] = Field(
+        default_factory=lambda: [AgendaPreset(title="閉会", minutes=5)])
 
 
 class MeetingBotStatus(StrEnum):
@@ -718,6 +735,43 @@ class MeetingBotAlias(BaseModel):
     display_name: str
     #: None は「会員ではない」と決めた表示名（LOM の公式アカウント・来賓など）
     member_id: str | None = None
+    updated_at: datetime
+    updated_by: str | None = None
+
+
+class MeetingAgendaItem(BaseModel):
+    """進行表の1議題（docs/meeting-bot-design.md §5.1）。"""
+
+    item_id: str
+    title: str
+    #: 持ち時間（分）
+    minutes: int = 10
+    #: 説明する人（会員 ID）。議案なら台帳の担当者から下書きする
+    presenter_member_id: str | None = None
+    #: 議案台帳から作った議題なら、その議案
+    proposal_id: str | None = None
+
+
+class AgendaStart(BaseModel):
+    """専務が［次の議題へ］などで確定した、議題の始まり（§5.2）。"""
+
+    item_id: str
+    at: datetime
+    by: str | None = None
+
+
+class MeetingAgenda(BaseModel):
+    """会議の進行表と、議題の進み（meetingAgendas/{event_id}。§5）。
+
+    starts は確定した始まりの記録（古い順）。最後のものが「いまの議題」。
+    一度も確定していなければ、進行表の予定時刻（会議の開始から持ち時間を積んだ時刻）で推し量る。
+    """
+
+    event_id: str
+    items: list[MeetingAgendaItem] = Field(default_factory=list)
+    starts: list[AgendaStart] = Field(default_factory=list)
+    #: 専務が［進行を終える］を押した時刻。これより後は知らせない
+    ended_at: datetime | None = None
     updated_at: datetime
     updated_by: str | None = None
 

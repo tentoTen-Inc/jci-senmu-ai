@@ -20,7 +20,7 @@
 | 管理サービス | Cloud Run `jci-sed-admin`（`ROLE=admin`、IAP）。管理画面 `/app` と管理 API `/api` |
 | データ | Firestore（Native） |
 | 毎時の処理 | Cloud Scheduler `jci-tick`（毎時 8–21 時 JST、期限 300 秒）→ `POST /tasks/tick`。予約投稿・催促を先に送り、ドライブ取込・索引は最後 |
-| 会議ボットの定足数 | Cloud Scheduler `jci-meeting-bot`（1分おき・7–23 時 JST）→ `POST /tasks/meeting-bot`。参加中のボットだけを読み、退出から60秒たった理事を欠席として数え直す（`docs/meeting-bot-design.md` §4.3）。参加中のボットが無ければ何もしない |
+| 会議ボットの定足数 | Cloud Scheduler `jci-meeting-bot`（1分おき・7–23 時 JST）→ `POST /tasks/meeting-bot`。参加中のボットだけを読み、退出から60秒たった理事を欠席として数え直す（`docs/meeting-bot-design.md` §4.3）。参加中のボットが無ければ何もしない。進行表を保存した会議は、議題の持ち時間の残り・超過も知らせる（§5.2） |
 | 周知の転送 | Cloud Scheduler `jci-relay`（5分おき）→ `POST /tasks/relay`。取込元グループの投稿を10分の区切りでまとめて対外連絡にする（`docs/line-relay-design.md`） |
 | シークレット | Secret Manager: `line-channel-secret` / `line-channel-access-token` / `admin-api-secret`（ほか Gmail の OAuth） |
 

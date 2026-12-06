@@ -86,6 +86,7 @@ from .line_messages import apply_postback, build_attendance_request
 from .link_api import public_router as liff_link_router
 from .link_api import router as link_router
 from .logging_setup import configure_logging
+from .meeting_bot import agenda as meeting_bot_agenda
 from .meeting_bot import presence as meeting_bot_presence
 from .meeting_bot import service as meeting_bot_service
 from .meeting_bot.provider import get_provider as get_meeting_bot_provider
@@ -647,6 +648,7 @@ def tasks_relay():
             **meeting_bot_service.enforce_limits(repo, now),
             "webhooks": meeting_bot_service.process_pending(repo, now),
             **meeting_bot_presence.watch(repo, now),
+            **meeting_bot_agenda.watch(repo, now),
         }
     except Exception:  # noqa: BLE001 - 周知の転送を止めない
         logger.exception("会議ボットの上限・受信箱の確認に失敗しました")
@@ -655,13 +657,16 @@ def tasks_relay():
 
 @app.post("/tasks/meeting-bot")
 def tasks_meeting_bot():
-    """会議ボットの定足数の見張り（docs/meeting-bot-design.md §4.3）。Cloud Scheduler から1分おき。
+    """会議ボットの定足数と時間の見張り（docs/meeting-bot-design.md §4.3・§5）。
+    Cloud Scheduler から1分おき。
 
     退出から猶予（既定60秒）が過ぎても戻らない理事を、欠席として数え直す。参加中のボットが
-    無ければ何もしない（読むのは参加中のボットだけ）。何度呼んでも知らせは1回だけ。
+    無ければ何もしない（読むのは参加中のボットだけ）。進行表を保存した会議は、議題の持ち時間の
+    残り・超過を知らせる（開始から12時間のうちの会議だけを読む）。何度呼んでも知らせは1回だけ。
     """
     repo = get_repo()
-    return meeting_bot_presence.watch(repo, datetime.now())
+    now = datetime.now()
+    return {**meeting_bot_presence.watch(repo, now), **meeting_bot_agenda.watch(repo, now)}
 
 
 # --------------------------------------------------------------------------- #

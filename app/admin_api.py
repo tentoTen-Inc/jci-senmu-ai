@@ -972,3 +972,104 @@ def delete_meeting_bot_room_attendee(event_id: str, participant_id: str,
                 action="meeting_bot.room_remove", target=event_id,
                 detail=f"participant={participant_id}")
     return _live(event_id)
+
+
+# --- 進行表と時間の見張り（docs/meeting-bot-design.md §5・§9。「会議の進行」画面）---
+def _agenda_error(e: Exception) -> HTTPException:
+    status = 409 if getattr(e, "conflict", False) else 404 if getattr(e, "not_found", False) \
+        else 400
+    return HTTPException(status_code=status, detail=str(e))
+
+
+def _agenda(event_id: str) -> dict:
+    from .meeting_bot import agenda
+    try:
+        return agenda.view(get_repo(), event_id, datetime.now())
+    except agenda.AgendaError as e:
+        raise _agenda_error(e) from e
+
+
+@router.get("/meeting-bot/agendas/{event_id}")
+def get_meeting_agenda(event_id: str):
+    """進行表と議題の進み。保存前は議案台帳からの下書きを返す。開いている間、画面が数秒おきに読む。"""
+    return _agenda(event_id)
+
+
+class AgendaItemIn(BaseModel):
+    item_id: str | None = None
+    title: str
+    minutes: int
+    presenter_member_id: str | None = None
+    proposal_id: str | None = None
+
+
+class AgendaItemsIn(BaseModel):
+    items: list[AgendaItemIn]
+
+
+@router.put("/meeting-bot/agendas/{event_id}")
+def put_meeting_agenda(event_id: str, payload: AgendaItemsIn,
+                       x_goog_authenticated_user_email: str | None = Header(default=None)):
+    from .meeting_bot import agenda
+    repo = get_repo()
+    actor = _actor(x_goog_authenticated_user_email)
+    try:
+        agenda.save_items(repo, event_id, [i.model_dump() for i in payload.items], actor=actor,
+                          now=datetime.now())
+    except agenda.AgendaError as e:
+        raise _agenda_error(e) from e
+    write_audit(repo, actor=actor, action="meeting_agenda.save", target=event_id,
+                detail=f"items={len(payload.items)}")
+    return _agenda(event_id)
+
+
+class AgendaAdvance(BaseModel):
+    #: 画面に出ていた「いまの議題」（開始前は None）。違えば 409（二度押しで2つ進めない）
+    expected_item_id: str | None = None
+
+
+@router.post("/meeting-bot/agendas/{event_id}/advance")
+def advance_meeting_agenda(event_id: str, payload: AgendaAdvance,
+                           x_goog_authenticated_user_email: str | None = Header(default=None)):
+    """［次の議題へ］（最後の議題なら［進行を終える］）。"""
+    from .meeting_bot import agenda
+    repo = get_repo()
+    actor = _actor(x_goog_authenticated_user_email)
+    try:
+        agenda.advance(repo, event_id, payload.expected_item_id, actor=actor, now=datetime.now())
+    except agenda.AgendaError as e:
+        raise _agenda_error(e) from e
+    write_audit(repo, actor=actor, action="meeting_agenda.advance", target=event_id,
+                detail=f"from={payload.expected_item_id}")
+    return _agenda(event_id)
+
+
+@router.post("/meeting-bot/agendas/{event_id}/items/{item_id}/start")
+def start_meeting_agenda_item(event_id: str, item_id: str,
+                              x_goog_authenticated_user_email: str | None = Header(default=None)):
+    """選んだ議題を、いま始まったと確定する（推定のずれ・順番の入れ替え）。"""
+    from .meeting_bot import agenda
+    repo = get_repo()
+    actor = _actor(x_goog_authenticated_user_email)
+    try:
+        agenda.jump(repo, event_id, item_id, actor=actor, now=datetime.now())
+    except agenda.AgendaError as e:
+        raise _agenda_error(e) from e
+    write_audit(repo, actor=actor, action="meeting_agenda.jump", target=event_id,
+                detail=f"item={item_id}")
+    return _agenda(event_id)
+
+
+@router.post("/meeting-bot/agendas/{event_id}/undo")
+def undo_meeting_agenda(event_id: str,
+                        x_goog_authenticated_user_email: str | None = Header(default=None)):
+    """直前の確定を取り消す（押し間違い）。"""
+    from .meeting_bot import agenda
+    repo = get_repo()
+    actor = _actor(x_goog_authenticated_user_email)
+    try:
+        agenda.undo(repo, event_id, actor=actor, now=datetime.now())
+    except agenda.AgendaError as e:
+        raise _agenda_error(e) from e
+    write_audit(repo, actor=actor, action="meeting_agenda.undo", target=event_id)
+    return _agenda(event_id)
