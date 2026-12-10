@@ -602,6 +602,22 @@ class FirestoreRepository:
         snap = self._db.collection(COL_MEETING_BOT_TRANSCRIPTS).document(event_id).get()
         return MeetingBotTranscript.model_validate(snap.to_dict()) if snap.exists else None
 
+    def list_meeting_bot_transcript_heads(self) -> list[tuple[str, datetime]]:
+        # 本文（1件で最大 1MB）は読まず、題目の2項目だけを取り出す
+        out = []
+        for snap in self._db.collection(COL_MEETING_BOT_TRANSCRIPTS).select(
+                ["event_id", "fetched_at"]).stream():
+            data = snap.to_dict() or {}
+            fetched = data.get("fetched_at")
+            if isinstance(fetched, str):
+                fetched = datetime.fromisoformat(fetched)
+            if isinstance(fetched, datetime):
+                out.append((data.get("event_id") or snap.id, fetched.replace(tzinfo=None)))
+        return out
+
+    def delete_meeting_bot_transcript(self, event_id: str) -> None:
+        self._db.collection(COL_MEETING_BOT_TRANSCRIPTS).document(event_id).delete()
+
     def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
         from google.api_core.exceptions import Conflict  # AlreadyExists の親
 

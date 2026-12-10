@@ -44,8 +44,16 @@ def view(repo: Repository, event: Event) -> dict:
     """管理画面「議事録」の内容。"""
     minutes = repo.get_minutes(event.event_id)
     present, absent = mn.attendees(repo, event)
+    bot = repo.get_meeting_bot(event.event_id)
     base = {
         "configured": mn.is_configured(),
+        # 会議ボットの文字起こしから作るのに要るのは作業の知らせ（Pub/Sub）だけ
+        # （録画の一時置き場は要らない）
+        "bot_configured": mn.topic_path() is not None,
+        "bot_transcript": {
+            "status": bot.transcript_status.value, "utterances": bot.utterance_count,
+            "detail": bot.transcript_detail,
+        } if bot is not None and not bot.adhoc else None,
         "attendees": [{"member_id": m.member_id, "name": m.name, "absent": m in absent,
                        "nicknames": m.nicknames} for m in present + absent],
         "minutes": None,
@@ -92,6 +100,19 @@ def start_minutes(event_id: str, body: StartBody,
     try:
         mn.start(repo, event, recording=body.recording,
                  actor=_actor(x_goog_authenticated_user_email), now=datetime.now())
+    except mn.MinutesError as exc:
+        raise _error(exc) from exc
+    return view(repo, event)
+
+
+@router.post("/events/{event_id}/minutes/from-bot")
+def start_minutes_from_bot(event_id: str,
+                           x_goog_authenticated_user_email: str | None = Header(default=None)):
+    """［会議ボットの文字起こしから作る］録画の読み取りを省き、議事録の案だけを AI で作る。"""
+    repo, event = get_repo(), _event(event_id)
+    try:
+        mn.start_from_bot(repo, event, actor=_actor(x_goog_authenticated_user_email),
+                          now=datetime.now())
     except mn.MinutesError as exc:
         raise _error(exc) from exc
     return view(repo, event)

@@ -7,7 +7,7 @@ import MeetingBotTranscript from "./MeetingBotTranscript";
 import { Badge, Button, ErrorNote, Field, Panel, fmtDateTime, useUi } from "./ui";
 
 export type BotStatus = "requested" | "scheduled" | "joining" | "waiting_room" | "in_call" | "left" | "failed" | "cancelled";
-export type TranscriptStatus = "none" | "requested" | "done" | "failed";
+export type TranscriptStatus = "none" | "requested" | "done" | "failed" | "deleted";
 export type Bot = {
   event_id: string;
   bot_id: string;
@@ -41,6 +41,7 @@ export const TRANSCRIPT_STATUS: Record<TranscriptStatus, string> = {
   requested: "文字起こしを作成中",
   done: "文字起こしあり",
   failed: "文字起こしを作れませんでした",
+  deleted: "文字起こしは保存期間を過ぎて消しました",
 };
 
 export const ACTIVE: BotStatus[] = ["requested", "scheduled", "joining", "waiting_room", "in_call"];

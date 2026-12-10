@@ -12,7 +12,7 @@ import re
 import uuid
 from datetime import datetime, timedelta
 
-from .. import config
+from .. import config, lom
 from ..file_links import public_base_url
 from ..models import (
     Event,
@@ -338,7 +338,78 @@ def _apply_transcript_done(repo: Repository, bot: MeetingBot, ev: BotEvent, now:
     bot.utterance_count = len(result.utterances)
     bot.updated_at = now
     repo.save_meeting_bot(bot)
+    _notify_transcript(repo, bot, now)
     return True
+
+
+#: 静音時間で送れなかった「文字起こしが届いた」の知らせを、毎時の tick で送り直す間
+TRANSCRIPT_NOTICE_WINDOW = timedelta(days=2)
+
+
+def _notify_transcript(repo: Repository, bot: MeetingBot, now: datetime) -> None:
+    """文字起こしが届いたことを専務に知らせる（議事録づくりの入口。M-4）。
+
+    議事録の案づくりは専務が管理画面のボタンで始める（費用がかかり、内々の会議もあるため）。
+    会議（Event）が無い「URL で入れる（テスト）」のボットは議事録を作れないので知らせない。
+    """
+    if bot.adhoc or not bot.utterance_count or repo.get_event(bot.event_id) is None:
+        return
+    url = lom.admin_url(f"/app/events?id={bot.event_id}")
+    text = (f"【会議ボット】「{_title(repo, bot)}」の文字起こしが届きました"
+            f"（{bot.utterance_count}発言）。議事録の案は、管理画面の会議の「議事録」で"
+            "［会議ボットの文字起こしから作る］を押すと作れます。")
+    _notify_once(repo, bot, "transcript_done", f"{text}\n\n{url}" if url else text, now)
+
+
+def housekeeping(repo: Repository, now: datetime) -> dict:
+    """毎時の tick: 送れなかった文字起こしの知らせを送り直し、日に1回、保存期間を過ぎた
+    文字起こしを消す（docs/meeting-bot-design.md §7）。"""
+    resent = 0
+    for bot in repo.list_meeting_bots_by_status(MeetingBotStatus.left.value):
+        pending = (bot.transcript_status == TranscriptStatus.done
+                   and "transcript_done" not in bot.notified)
+        if pending and now - bot.updated_at <= TRANSCRIPT_NOTICE_WINDOW:
+            _notify_transcript(repo, bot, now)
+            resent += "transcript_done" in bot.notified
+    purged = 0
+    if repo.claim_once(f"meeting-bot-transcripts:{now:%Y%m%d}"):
+        purged = purge_transcripts(repo, now)
+    return {"transcript_notices": resent, "transcripts_purged": purged}
+
+
+def purge_transcripts(repo: Repository, now: datetime) -> int:
+    """保存期間（設定の日数）を過ぎた文字起こしを消す。
+
+    数え始めは、取り込んだ時刻と議事録の最後の更新（案の修正・保存・送信）の遅いほう。
+    議事録を作っている最中の会議は消さない。議事録の書き起こし（meetingMinutes の中）は
+    議事録の側の保存期間に従い、ここでは消さない。
+    """
+    from ..minutes import ACTIVE  # 議事録の部品は会議ボットの部品より後に読み込まれる
+
+    days = repo.get_settings().meeting_bot.transcript_retention_days
+    if days <= 0:
+        return 0
+    purged = 0
+    for event_id, fetched_at in repo.list_meeting_bot_transcript_heads():
+        base = fetched_at
+        minutes = repo.get_minutes(event_id)
+        if minutes is not None:
+            if minutes.status in ACTIVE:
+                continue
+            if minutes.updated_at and minutes.updated_at > base:
+                base = minutes.updated_at
+        if now - base < timedelta(days=days):
+            continue
+        repo.delete_meeting_bot_transcript(event_id)
+        bot = repo.get_meeting_bot(event_id)
+        if bot is not None:
+            bot.transcript_status = TranscriptStatus.deleted
+            bot.transcript_detail = f"保存期間（{days}日）を過ぎたので消しました"
+            bot.updated_at = now
+            repo.save_meeting_bot(bot)
+        logger.info("会議ボットの文字起こしを保存期間で消しました: %s", event_id)
+        purged += 1
+    return purged
 
 
 def _apply_artifact_failed(repo: Repository, bot: MeetingBot, ev: BotEvent,

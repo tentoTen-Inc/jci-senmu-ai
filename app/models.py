@@ -541,6 +541,9 @@ class MeetingBotSetting(BaseModel):
     transcript_language: str = "ja"
     #: 業者側に録音・文字起こしを残す時間（時間）。こちらに取り込んだ後は業者側に要らない
     recording_retention_hours: int = 72
+    #: こちらに取り込んだ文字起こしを残す日数（M-4）。取り込んだ日と議事録の最後の更新の
+    #: 遅いほうから数える。0 なら消さない
+    transcript_retention_days: int = 90
     #: 定足数を見張る会議の種類（§4）。会議に定足数（Event.quorum）があれば種類を問わず見張る
     quorum_event_types: list[str] = Field(default_factory=lambda: ["理事会"])
     #: 議決に加わる「理事」として数える役職（会員の officer_role・委員会の役職のどちらかに一致）。
@@ -580,6 +583,7 @@ class TranscriptStatus(StrEnum):
     requested = "requested"  # 業者に文字起こしを頼んだ
     done = "done"  # こちらに取り込んだ
     failed = "failed"  # 作れなかった
+    deleted = "deleted"  # 保存期間を過ぎて、こちらの文字起こしを消した（M-4）
 
 
 class QuorumLapse(BaseModel):
@@ -669,6 +673,8 @@ class Utterance(BaseModel):
     start: float | None = None
     end: float | None = None
     text: str
+    #: 話し始めた時刻（業者の絶対時刻を日本時間に直したもの。進行表の議題と突き合わせる）
+    at: datetime | None = None
 
 
 class MeetingBotTranscript(BaseModel):
@@ -1478,7 +1484,9 @@ class MinutesSegment(BaseModel):
     start: str
     end: str | None = None
     speaker: str | None = None  # 会員ID。わからなければ None（名前を推測で書かない）
-    speaker_by: str | None = None  # voice | called | screen | human
+    speaker_by: str | None = None  # voice | called | screen | human | bot（会議ボットの参加者）
+    #: 会議ボットの文字起こしの Meet の表示名（会員に結び付かなかった人。会館の端末など）
+    speaker_name: str | None = None
     text: str = ""
     proposal: str | None = None  # 議案ID
     screen: str | None = None  # 画面に映っていたもの（資料名・行など）
@@ -1567,7 +1575,8 @@ class MeetingMinutes(BaseModel):
     recording_file_id: str | None = None
     recording_name: str | None = None
     recording_folder_id: str | None = None
-    source: str = "meet_recording"  # meet_recording | meet_transcript | upload
+    #: meet_recording | meet_transcript | upload | meeting_bot（会議ボットの文字起こし。M-4）
+    source: str = "meet_recording"
     gcs_uri: str | None = None
     duration_sec: int | None = None
     chunk: int = 0  # 一次の読み取りで次に読む区切り（0 始まり）

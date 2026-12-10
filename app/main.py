@@ -566,6 +566,8 @@ def tasks_tick():
     # カレンダーの取込の後に行う（取り込んだ日時の変更で予約し直すため）
     try:
         bot_result = meeting_bot_service.schedule_due(repo, now)
+        # 送れなかった「文字起こしが届いた」の知らせ・保存期間を過ぎた文字起こしの削除（日に1回）
+        bot_result.update(meeting_bot_service.housekeeping(repo, now))
     except Exception:  # noqa: BLE001 - tick 本体を止めない
         logger.exception("会議ボットの予約に失敗しました")
         bot_result = {"error": "meeting_bot_failed"}

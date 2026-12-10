@@ -199,6 +199,10 @@ class Repository(Protocol):
     def list_meeting_bots_by_status(self, status: str) -> list[MeetingBot]: ...
     def save_meeting_bot_transcript(self, transcript: MeetingBotTranscript) -> None: ...
     def get_meeting_bot_transcript(self, event_id: str) -> MeetingBotTranscript | None: ...
+    def list_meeting_bot_transcript_heads(self) -> list[tuple[str, datetime]]:
+        """取り込んだ文字起こしの (event_id, 取り込んだ時刻)。本文は読まない（保存期間の判定）。"""
+        ...
+    def delete_meeting_bot_transcript(self, event_id: str) -> None: ...
     def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
         """署名を確かめた Webhook を置く。同じ webhook-id が既にあれば置かずに False。"""
         ...
@@ -676,6 +680,12 @@ class InMemoryRepository:
     def get_meeting_bot_transcript(self, event_id: str) -> MeetingBotTranscript | None:
         item = self._meeting_bot_transcripts.get(event_id)
         return item.model_copy(deep=True) if item else None
+
+    def list_meeting_bot_transcript_heads(self) -> list[tuple[str, datetime]]:
+        return [(t.event_id, t.fetched_at) for t in self._meeting_bot_transcripts.values()]
+
+    def delete_meeting_bot_transcript(self, event_id: str) -> None:
+        self._meeting_bot_transcripts.pop(event_id, None)
 
     def add_meeting_bot_webhook(self, hook: MeetingBotWebhook) -> bool:
         if hook.webhook_id in self._meeting_bot_webhooks:

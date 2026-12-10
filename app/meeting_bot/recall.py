@@ -290,11 +290,13 @@ def parse_transcript(items: list) -> list[Utterance]:
             continue
         person = item.get("participant") or {}
         pid = person.get("id")
-        start = (words[0].get("start_timestamp") or {}).get("relative") if words else None
+        first = (words[0].get("start_timestamp") or {}) if words else {}
+        start = first.get("relative")
         end = (words[-1].get("end_timestamp") or {}).get("relative") if words else None
         out.append(Utterance(speaker=person.get("name") or "（名前なし）",
                              participant_id=str(pid) if pid is not None else None,
-                             start=start, end=end, text=text))
+                             start=start, end=end, text=text,
+                             at=_parse_time(first.get("absolute"))))
     return out
 
 

@@ -388,7 +388,8 @@ def test_transcript_request_and_fetch():
     sleeps = []
     download = [
         {"participant": {"id": 7, "name": "山田 太郎"}, "language_code": "ja",
-         "words": [{"text": "第1号議案", "start_timestamp": {"relative": 1.0},
+         "words": [{"text": "第1号議案", "start_timestamp": {
+                       "relative": 1.0, "absolute": "2026-12-08T10:00:01Z"},
                     "end_timestamp": {"relative": 1.8}},
                    {"text": "に入ります", "start_timestamp": {"relative": 1.8},
                     "end_timestamp": {"relative": 2.5}}]},
@@ -410,6 +411,9 @@ def test_transcript_request_and_fetch():
     assert [(u.speaker, u.text) for u in result.utterances] == [
         ("山田 太郎", "第1号議案に入ります"), ("Ken", "Thank you")]
     assert result.utterances[0].start == 1.0 and result.utterances[0].end == 2.5
+    # 話し始めの絶対時刻は日本時間に直す（進行表の議題と突き合わせる）
+    assert result.utterances[0].at == datetime(2026, 12, 8, 19, 0, 1)
+    assert result.utterances[1].at is None
     # 署名付きの取り出し先には API キーを付けない
     assert t.requests[2][1] == "https://dl/x?sig=1" and "Authorization" not in t.requests[2][2]
 
@@ -518,7 +522,88 @@ def test_recording_done_requests_transcript_and_transcript_done_saves_it(repo, s
     assert bot.transcript_status == TranscriptStatus.done and bot.utterance_count == 1
     saved = repo.get_meeting_bot_transcript("e1")
     assert saved.utterances[0].text == "第1号議案に入ります" and saved.language == "ja"
-    assert sent == []
+    # 議事録づくりの入口を専務に知らせる（1回だけ。再送が届いても二度は知らせない）
+    assert len(sent) == 1 and "文字起こしが届きました（1発言）" in sent[0]
+    assert "会議ボットの文字起こしから作る" in sent[0]
+    mbs.apply_events(repo, p.parse_webhook(
+        _artifact_body("transcript.done", "bot1", transcript="tr-rec1")), T0, p)
+    assert len(sent) == 1
+
+
+def test_transcript_notice_waits_for_quiet_hours_and_skips_adhoc(repo, monkeypatch):
+    out, quiet = [], [True]
+
+    def fake_notify(repo, text, now, kind, urgent=False):
+        if quiet[0]:
+            return False  # 静音時間
+        out.append(text)
+        return True
+    monkeypatch.setattr(mbs, "notify_sed", fake_notify)
+    repo.upsert_event(_event("e1"))
+    p = FakeProvider()
+    mbs.join_now(repo, repo.get_event("e1"), T0, provider=p)
+    mbs.apply_events(repo, p.parse_webhook(_status_body("bot1", "done")), T0, p)
+    mbs.apply_events(repo, p.parse_webhook(
+        _artifact_body("transcript.done", "bot1", transcript="tr1")), T0, p)
+    assert out == [] and "transcript_done" not in repo.get_meeting_bot("e1").notified
+    # 静音時間が明けたら毎時の tick で送り直す（1回だけ）
+    quiet[0] = False
+    later = T0 + timedelta(hours=10)
+    assert mbs.housekeeping(repo, later)["transcript_notices"] == 1
+    assert mbs.housekeeping(repo, later + timedelta(hours=1))["transcript_notices"] == 0
+    assert len(out) == 1
+    # 2日を過ぎたら送り直さない
+    bot = repo.get_meeting_bot("e1")
+    bot.notified.remove("transcript_done")
+    repo.save_meeting_bot(bot)
+    assert mbs.housekeeping(repo, later + timedelta(days=3))["transcript_notices"] == 0
+    # URL で入れたボット（会議が無い）は議事録を作れないので知らせない
+    mbs.join_url(repo, MEET, "テスト", T0, provider=p)
+    adhoc = next(b for b in repo.list_meeting_bots() if b.adhoc)
+    mbs.apply_events(repo, p.parse_webhook(
+        _artifact_body("transcript.done", adhoc.bot_id, transcript="tr2")), T0, p)
+    assert len(out) == 1
+
+
+def test_transcripts_are_purged_after_retention(repo, sent):
+    from app.models import MeetingBotTranscript, MeetingMinutes, MinutesStatus
+    for eid in ("e1", "e2", "e3"):
+        repo.upsert_event(_event(eid))
+        mbs.join_now(repo, repo.get_event(eid), T0, provider=FakeProvider())
+        repo.save_meeting_bot_transcript(MeetingBotTranscript(
+            event_id=eid, transcript_id=f"tr-{eid}", fetched_at=T0,
+            utterances=[Utterance(speaker="山田", text="発言")]))
+        bot = repo.get_meeting_bot(eid)
+        bot.transcript_status = TranscriptStatus.done
+        repo.save_meeting_bot(bot)
+    # e2 は議事録を後で直した（数え始めが遅くなる）。e3 は議事録を作っている最中
+    repo.save_minutes(MeetingMinutes(event_id="e2", status=MinutesStatus.ready,
+                                     updated_at=T0 + timedelta(days=30)))
+    repo.save_minutes(MeetingMinutes(event_id="e3", status=MinutesStatus.drafting,
+                                     updated_at=T0))
+    assert mbs.purge_transcripts(repo, T0 + timedelta(days=89)) == 0
+    assert mbs.purge_transcripts(repo, T0 + timedelta(days=91)) == 1
+    assert repo.get_meeting_bot_transcript("e1") is None
+    bot = repo.get_meeting_bot("e1")
+    assert bot.transcript_status == TranscriptStatus.deleted and "90日" in bot.transcript_detail
+    assert repo.get_meeting_bot_transcript("e2") is not None
+    assert repo.get_meeting_bot_transcript("e3") is not None
+    assert mbs.purge_transcripts(repo, T0 + timedelta(days=121)) == 1
+    assert repo.get_meeting_bot_transcript("e2") is None
+    # 0 日の設定なら消さない。毎時の tick からは日に1回だけ
+    s = repo.get_settings()
+    s.meeting_bot.transcript_retention_days = 0
+    repo.save_settings(s)
+    assert mbs.purge_transcripts(repo, T0 + timedelta(days=999)) == 0
+    s.meeting_bot.transcript_retention_days = 90
+    repo.save_settings(s)
+    day = T0 + timedelta(days=999)
+    repo.upsert_event(_event("e3"))
+    repo.save_minutes(MeetingMinutes(event_id="e3", status=MinutesStatus.ready, updated_at=T0))
+    assert mbs.housekeeping(repo, day)["transcripts_purged"] == 1
+    repo.save_meeting_bot_transcript(MeetingBotTranscript(
+        event_id="e9", transcript_id="tr9", fetched_at=T0))
+    assert mbs.housekeeping(repo, day + timedelta(hours=1))["transcripts_purged"] == 0
 
 
 def test_transcription_off_and_failures(repo, sent):
