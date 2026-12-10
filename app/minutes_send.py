@@ -390,7 +390,8 @@ def doc_html(repo: Repository, event: Event, minutes: MeetingMinutes) -> str:
                    + "".join(f"<li>{e(x)}</li>" for x in minutes.confirmations) + "</ul>")
     out.append("<h2>付録：書き起こし</h2>")
     for seg in minutes.segments:
-        who = name(seg.speaker, "（話者不明）")
+        who = name(seg.speaker, f"（話者不明・{seg.speaker_name}）" if seg.speaker_name
+                   else "（話者不明）")
         out.append(f"<p>[{e(seg.start)}] {who}：{e(seg.text)}</p>")
     return "<html><head><meta charset='utf-8'></head><body>" + "".join(out) + "</body></html>"
 

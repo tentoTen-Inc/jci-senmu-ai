@@ -2,7 +2,7 @@
 
 AI（Gemini）・ドライブ・Cloud Storage・Pub/Sub はモック。架空の会議・会員・議案で確かめる。
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,18 +12,28 @@ from app import minutes as mn
 from app import minutes_send as ms
 from app.deps import set_repo
 from app.models import (
+    AgendaStart,
     Attendance,
     AttendanceStatus,
     Event,
     EventType,
     LineGroup,
+    MeetingAgenda,
+    MeetingAgendaItem,
+    MeetingBot,
+    MeetingBotParticipant,
+    MeetingBotStatus,
+    MeetingBotTranscript,
     Member,
     MinutesSetting,
     MinutesStatus,
+    ParticipantMatch,
     QuietHours,
     Settings,
     TargetScope,
     TargetScopeKind,
+    TranscriptStatus,
+    Utterance,
 )
 from app.repository import InMemoryRepository
 from tests.conftest import ADMIN_AUTH
@@ -420,3 +430,131 @@ def test_save_doc_reuses_the_same_file(repo, monkeypatch):
     body = uploads[0][3]
     assert "付録：書き起こし" in body and "（話者不明）" in body and "入会候補者" not in body
     assert client.get("/api/events/ev1/minutes").json()["doc_url"].endswith("/DOC1/edit")
+
+
+# --------------------------------------------------------------------------- #
+# 会議ボットの文字起こしから作る（docs/meeting-bot-design.md §6・M-4）
+# --------------------------------------------------------------------------- #
+REC0 = datetime(2026, 11, 5, 19, 0)  # 録音の始まり
+
+
+def _bot(repo, *, utterances=None, with_at=True):
+    repo.save_meeting_bot(MeetingBot(
+        event_id="ev1", provider="recall", bot_id="b1", status=MeetingBotStatus.left,
+        meeting_url="https://meet.google.com/aaa-bbbb-ccc", event_start=REC0,
+        join_at=REC0, created_at=REC0, updated_at=REC0, joined_at=REC0,
+        transcript_status=TranscriptStatus.done, utterance_count=4))
+    # 理事長は入り直して番号が 1 → 5 に変わった。会館の端末は会員に結び付かない
+    for pid, key, name, member, platform in [
+        ("pa", "meet:a", "青木 一郎", "m1", ["1", "5"]),
+        ("pb", "meet:b", "江口 隆之", "m2", ["2"]),
+        ("pc", "meet:c", "会館の端末", None, ["3"]),
+    ]:
+        repo.save_meeting_bot_participant(MeetingBotParticipant(
+            event_id="ev1", participant_id=pid, key=key, name=name, member_id=member,
+            match=ParticipantMatch.name if member else ParticipantMatch.none,
+            platform_ids=platform, updated_at=REC0))
+    rows = utterances or [("1", 5, "開会します"), ("2", 70, "第1号議案の説明をします"),
+                          ("3", 130, "会館から質問です"), ("5", 200, "理事長です、承知しました")]
+    repo.save_meeting_bot_transcript(MeetingBotTranscript(
+        event_id="ev1", transcript_id="tr1", language="ja", fetched_at=REC0 + timedelta(hours=2),
+        utterances=[Utterance(speaker={"1": "青木 一郎", "5": "青木 一郎", "2": "江口 隆之",
+                                       "3": "会館の端末"}[pid],
+                              participant_id=pid, start=sec, end=sec + 8, text=text,
+                              at=REC0 + timedelta(seconds=sec) if with_at else None)
+                    for pid, sec, text in rows]))
+
+
+def _agenda(repo):
+    repo.save_meeting_agenda(MeetingAgenda(
+        event_id="ev1", updated_at=REC0,
+        items=[MeetingAgendaItem(item_id="i0", title="開会", minutes=1),
+               MeetingAgendaItem(item_id="i1", title="第1号議案", minutes=10, proposal_id="p1")],
+        starts=[AgendaStart(item_id="i0", at=REC0),
+                AgendaStart(item_id="i1", at=REC0 + timedelta(minutes=1))]))
+
+
+def test_segments_use_member_links_and_agenda(repo):
+    _bot(repo)
+    _agenda(repo)
+    event = repo.get_event("ev1")
+    segs = mn.bot_segments(repo, event, repo.get_meeting_bot_transcript("ev1"))
+    assert [(s.start, s.speaker, s.speaker_by, s.speaker_name) for s in segs] == [
+        ("00:00:05", "m1", "bot", None), ("00:01:10", "m2", "bot", None),
+        ("00:02:10", None, None, "会館の端末"), ("00:03:20", "m1", "bot", None)]
+    # 進行表で確定した議題の始まりから、議案を当てる（開会は議案なし）
+    assert [s.proposal for s in segs] == [None, "p1", "p1", "p1"]
+    text = mn.transcript_text(repo, repo.get_minutes("ev1") or mn.MeetingMinutes(
+        event_id="ev1", segments=segs))
+    assert "--- ここから議案 p1 ---" in text
+    assert "（話者不明・表示名「会館の端末」）: 会館から質問です" in text
+
+
+def test_agenda_without_absolute_times_uses_bot_join(repo):
+    _bot(repo, with_at=False)
+    _agenda(repo)
+    segs = mn.bot_segments(repo, repo.get_event("ev1"), repo.get_meeting_bot_transcript("ev1"))
+    assert [s.proposal for s in segs] == [None, "p1", "p1", "p1"]
+
+
+def test_start_from_bot_skips_recording_and_drafts(repo):
+    _bot(repo)
+    view = client.get("/api/events/ev1/minutes").json()
+    assert view["bot_transcript"] == {"status": "done", "utterances": 4, "detail": None}
+    assert view["bot_configured"] is True
+    res = client.post("/api/events/ev1/minutes/from-bot")
+    assert res.status_code == 200, res.text
+    minutes = repo.get_minutes("ev1")
+    assert minutes.source == "meeting_bot" and minutes.status == MinutesStatus.drafting
+    assert minutes.recording_file_id is None and len(minutes.segments) == 4
+    _run(repo)
+    minutes = repo.get_minutes("ev1")
+    assert minutes.status == MinutesStatus.ready
+    # 録画の読み取り・画面の確認はしない（まとめだけ）
+    assert [c[0] for c in repo.calls] == ["minutes_draft"]
+    assert "【議事録の案】第2回五役会" in repo.notices[-1]
+    # 付録の書き起こしには、結び付かない参加者の表示名を残す
+    html = ms.doc_html(repo, repo.get_event("ev1"), minutes)
+    assert "（話者不明・会館の端末）" in html and "江口" in html
+
+
+def test_speakers_outside_attendance_are_kept(repo, monkeypatch):
+    # 出欠の対象でない会員（m4）が話しても、まとめで会員IDを消さない
+    _bot(repo, utterances=[("2", 10, "説明します")])
+    p = repo.get_meeting_bot_participant("ev1", "pb")
+    p.member_id = "m4"
+    repo.save_meeting_bot_participant(p)
+    client.post("/api/events/ev1/minutes/from-bot")
+    draft_prompt = []
+
+    def generate(task, parts, **kw):
+        draft_prompt.append(parts[0]["text"])
+        return {"sections": [{"title": "議題", "opinions": [{"by": "m4", "point": "意見"}]}]}, \
+            mn.InferenceUsage(model="gemini-2.5-pro", input_tokens=1, output_tokens=1)
+    monkeypatch.setattr(mn, "generate", generate)
+    _run(repo)
+    minutes = repo.get_minutes("ev1")
+    assert minutes.sections[0].opinions[0].by == "m4"
+    assert "m4: 田村 修" in draft_prompt[0]
+
+
+def test_from_bot_errors_and_resume(repo, monkeypatch):
+    res = client.post("/api/events/ev1/minutes/from-bot")
+    assert res.status_code == 409 and "文字起こしがありません" in res.json()["detail"]
+    _bot(repo)
+    # 録画の一時置き場が無くても、作業の知らせ（Pub/Sub）があれば作れる
+    monkeypatch.delenv("MINUTES_BUCKET")
+    assert client.get("/api/events/ev1/minutes").json()["bot_configured"] is True
+
+    def broken(*a, **kw):
+        raise RuntimeError("Gemini API 500")
+    monkeypatch.setattr(mn, "generate", broken)
+    assert client.post("/api/events/ev1/minutes/from-bot").status_code == 200
+    assert client.post("/api/events/ev1/minutes/from-bot").status_code == 409  # 作っている最中
+    _run(repo)
+    assert repo.get_minutes("ev1").status == MinutesStatus.failed
+    # ［続きから］は、まとめの段からやり直す（録画を写す段に戻らない）
+    assert client.post("/api/events/ev1/minutes/resume").status_code == 200
+    assert repo.get_minutes("ev1").status == MinutesStatus.drafting
+    monkeypatch.delenv("MINUTES_TOPIC")
+    assert client.get("/api/events/ev1/minutes").json()["bot_configured"] is False

@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import config, lake, llm, lom, lom_drive
 from .audit import write_audit
@@ -28,6 +28,7 @@ from .models import (
     AttendanceStatus,
     Event,
     InferenceUsage,
+    MeetingBotTranscript,
     MeetingMinutes,
     Member,
     MinutesActionItem,
@@ -320,8 +321,14 @@ def glossary(repo: Repository) -> list[str]:
     return sorted({w.strip() for w in words if w and w.strip()})
 
 
-def materials(repo: Repository, event: Event) -> str:
+def materials(repo: Repository, event: Event, extra: set[str] | None = None) -> str:
+    """AI に渡す材料。extra は書き起こしで話者が決まっている会員（出欠の記録に無くても足す）。"""
     present, absent = attendees(repo, event)
+    known = {m.member_id for m in present + absent}
+    for member_id in sorted((extra or set()) - known):
+        member = repo.get_member(member_id)
+        if member is not None:
+            present.append(member)
 
     def line(m: Member) -> str:
         bits = [f"{m.member_id}: {m.name}"]
@@ -467,11 +474,28 @@ def _clean_member(value, allowed: set[str]) -> str | None:
     return value if isinstance(value, str) and value in allowed else None
 
 
+def speaker_label(names: dict[str, str], seg: MinutesSegment) -> str:
+    if seg.speaker and seg.speaker in names:
+        return names[seg.speaker]
+    if seg.speaker_name:
+        return f"（話者不明・表示名「{seg.speaker_name}」）"
+    return "（話者不明）"
+
+
 def transcript_text(repo: Repository, minutes: MeetingMinutes) -> str:
+    """まとめに渡す書き起こし。議案が変わる所に区切りの行を入れる（進行表・AI の判定から）。"""
     names = {m.member_id: m.name for m in repo.list_members()}
-    return "\n".join(
-        f"[{s.start}] {names.get(s.speaker or '', '（話者不明）')}: {s.text}"
-        for s in minutes.segments)
+    out, current = [], None
+    for s in minutes.segments:
+        if s.proposal and s.proposal != current:
+            out.append(f"--- ここから議案 {s.proposal} ---")
+        current = s.proposal or current
+        out.append(f"[{s.start}] {speaker_label(names, s)}: {s.text}")
+    return "\n".join(out)
+
+
+def _speakers(minutes: MeetingMinutes) -> set[str]:
+    return {s.speaker for s in minutes.segments if s.speaker}
 
 
 # --------------------------------------------------------------------------- #
@@ -638,11 +662,12 @@ def _step_verify(repo: Repository, minutes: MeetingMinutes, event: Event, now: d
 
 
 def _step_draft(repo: Repository, minutes: MeetingMinutes, event: Event, now: datetime) -> None:
-    prompt = _DRAFT_PROMPT.format(materials=materials(repo, event),
+    speakers = _speakers(minutes)
+    prompt = _DRAFT_PROMPT.format(materials=materials(repo, event, speakers),
                                   transcript=transcript_text(repo, minutes))
     data, usage = generate("minutes_draft", [{"text": prompt}], timeout=540)
     record_inference(repo, kind="minutes_draft", usage=usage, now=now, target=event.event_id)
-    apply_draft(minutes, data, _member_ids(repo, event))
+    apply_draft(minutes, data, _member_ids(repo, event) | speakers)
     if minutes.gcs_uri:
         _delete_gcs(minutes.gcs_uri)
         minutes.gcs_uri = None
@@ -710,10 +735,7 @@ def start(repo: Repository, event: Event, *, recording: str, actor: str,
     """［議事録を作る］: 録画を確かめて作業を作り、ワーカーに知らせる。"""
     if not is_configured():
         raise MinutesError(503, "議事録を作る設定がまだありません（scripts/setup_minutes.sh）。")
-    current = repo.get_minutes(event.event_id)
-    if current and current.status in ACTIVE and current.updated_at \
-            and (now - current.updated_at).total_seconds() < 30 * 60:
-        raise MinutesError(409, "議事録を作っているところです。終わるまでお待ちください。")
+    current = _current(repo, event, now)
     meta = find_recording(recording)
     minutes = MeetingMinutes(
         event_id=event.event_id, run_id=uuid.uuid4().hex[:12], seq=0,
@@ -732,12 +754,106 @@ def start(repo: Repository, event: Event, *, recording: str, actor: str,
     return minutes
 
 
+def _current(repo: Repository, event: Event, now: datetime) -> MeetingMinutes | None:
+    """いまの作業。作っている最中（30分のうちに進んだもの）なら作り直させない。"""
+    current = repo.get_minutes(event.event_id)
+    if current and current.status in ACTIVE and current.updated_at \
+            and (now - current.updated_at).total_seconds() < 30 * 60:
+        raise MinutesError(409, "議事録を作っているところです。終わるまでお待ちください。")
+    return current
+
+
+def _recording_start(repo: Repository, event_id: str,
+                     transcript: MeetingBotTranscript) -> datetime | None:
+    """会議ボットの録音が始まった時刻（発言の絶対時刻から。無ければボットが入った時刻）。"""
+    for u in transcript.utterances:
+        if u.at is not None and u.start is not None:
+            return u.at - timedelta(seconds=u.start)
+    bot = repo.get_meeting_bot(event_id)
+    return bot.joined_at if bot else None
+
+
+def _agenda_proposals(repo: Repository, event_id: str) -> list[tuple[datetime, str | None]]:
+    """進行表で確定した議題の始まりと、その議題の議案（時刻の順。M-3 の記録）。"""
+    agenda = repo.get_meeting_agenda(event_id)
+    if agenda is None:
+        return []
+    proposal = {it.item_id: it.proposal_id for it in agenda.items}
+    marks = [(st.at, proposal.get(st.item_id)) for st in agenda.starts]
+    if agenda.ended_at is not None:
+        marks.append((agenda.ended_at, None))
+    return sorted(marks, key=lambda x: x[0])
+
+
+def bot_segments(repo: Repository, event: Event,
+                 transcript: MeetingBotTranscript) -> list[MinutesSegment]:
+    """会議ボットの文字起こしを議事録の書き起こしにする（docs/meeting-bot-design.md §6）。
+
+    話者は Meet の参加者と会員の結び付け（M-2。管理画面で直した結び付けも含む）で決める。
+    結び付かない参加者（会館の端末・会員でない人）は話者不明にして、表示名を残す。
+    議案は進行表で確定した議題の始まりの時刻で決める（M-3。押していなければ空）。
+    """
+    by_platform: dict[str, str | None] = {}
+    for p in repo.list_meeting_bot_participants(event.event_id):
+        for pid in p.platform_ids:
+            by_platform[pid] = p.member_id
+    marks = _agenda_proposals(repo, event.event_id)
+    rec0 = _recording_start(repo, event.event_id, transcript) if marks else None
+    out = []
+    for u in transcript.utterances:
+        member = by_platform.get(u.participant_id or "")
+        at = u.at or (rec0 + timedelta(seconds=u.start) if rec0 and u.start is not None
+                      else None)
+        proposal = None
+        if at is not None:
+            for mark_at, mark_proposal in marks:
+                if mark_at > at:
+                    break
+                proposal = mark_proposal
+        out.append(MinutesSegment(
+            start=hms(int(u.start or 0)), end=hms(int(u.end)) if u.end is not None else None,
+            speaker=member, speaker_by="bot" if member else None,
+            speaker_name=None if member else u.speaker, text=u.text, proposal=proposal))
+    return out
+
+
+def start_from_bot(repo: Repository, event: Event, *, actor: str,
+                   now: datetime) -> MeetingMinutes:
+    """［会議ボットの文字起こしから作る］: 録画の読み取りを省き、まとめの段から始める（M-4）。"""
+    if topic_path() is None:
+        raise MinutesError(503, "議事録を作る設定がまだありません（scripts/setup_minutes.sh）。")
+    current = _current(repo, event, now)
+    transcript = repo.get_meeting_bot_transcript(event.event_id)
+    if transcript is None or not transcript.utterances:
+        raise MinutesError(409, "この会議の会議ボットの文字起こしがありません"
+                                "（保存期間を過ぎて消した場合を含む）。")
+    segments = bot_segments(repo, event, transcript)
+    last = max((u.end or u.start or 0) for u in transcript.utterances)
+    minutes = MeetingMinutes(
+        event_id=event.event_id, run_id=uuid.uuid4().hex[:12], seq=0,
+        status=MinutesStatus.drafting, source="meeting_bot",
+        recording_name=f"会議ボットの文字起こし（{len(segments)}発言）",
+        duration_sec=int(last), segments=segments, requested_by=actor,
+        created_at=now, updated_at=now,
+        doc_id=current.doc_id if current else None,
+        sends=current.sends if current else [])
+    repo.save_minutes(minutes)
+    write_audit(repo, actor=actor, action="minutes.start_bot", target=event.event_id,
+                detail=f"{len(segments)} utterances")
+    if not publish(minutes):
+        minutes.error = "作業を始められませんでした。［続きから］を押してください。"
+        repo.save_minutes(minutes)
+    return minutes
+
+
 def resume(repo: Repository, event: Event, *, actor: str, now: datetime) -> MeetingMinutes:
     """止まった作業を、止まった段から続ける（知らせを出し直す）。"""
     minutes = repo.get_minutes(event.event_id)
     if minutes is None or minutes.status in (MinutesStatus.ready,):
         raise MinutesError(409, "続ける作業がありません。")
-    if minutes.status == MinutesStatus.failed:
+    if minutes.status == MinutesStatus.failed and minutes.source == "meeting_bot":
+        minutes.status = MinutesStatus.drafting  # 録画を使わない作業は、まとめの段だけ
+    elif minutes.status == MinutesStatus.failed:
         minutes.status = MinutesStatus.copying if not minutes.gcs_uri else (
             MinutesStatus.transcribing if minutes.chunk < len(chunks(minutes.duration_sec or 0))
             else MinutesStatus.verifying)

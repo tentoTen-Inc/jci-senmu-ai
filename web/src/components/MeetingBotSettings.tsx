@@ -15,6 +15,7 @@ export type MeetingBotSetting = {
   transcribe: boolean;
   transcript_language: string;
   recording_retention_hours: number;
+  transcript_retention_days: number;
   quorum_event_types: string[];
   quorum_roles: string[];
   quorum_numerator: number;
@@ -65,7 +66,7 @@ export default function MeetingBotSettings({
   const dirty = JSON.stringify(merged) !== JSON.stringify(value);
   const presetsOk = [...merged.agenda_opening, ...merged.agenda_closing].every((p) => p.minutes >= 1 && p.minutes <= 240);
   const valid =
-    v.bot_name.trim() !== "" && v.max_minutes >= 30 && v.join_lead_minutes >= 0 && v.waiting_room_minutes >= 1 && v.recording_retention_hours >= 1 &&
+    v.bot_name.trim() !== "" && v.max_minutes >= 30 && v.join_lead_minutes >= 0 && v.waiting_room_minutes >= 1 && v.recording_retention_hours >= 1 && v.transcript_retention_days >= 0 &&
     v.quorum_roles.length > 0 && v.quorum_denominator >= 1 && v.quorum_numerator >= 1 && v.quorum_numerator <= v.quorum_denominator && v.absence_grace_seconds >= 0 &&
     v.agenda_warn_minutes >= 0 && v.agenda_proposal_minutes >= 1 && v.agenda_proposal_minutes <= 240 && presetsOk;
   const toggle = (list: string[], x: string, on: boolean) => (on ? [...list, x] : list.filter((y) => y !== x));
@@ -136,6 +137,15 @@ export default function MeetingBotSettings({
             className="num w-24"
             value={v.recording_retention_hours}
             onChange={(e) => setV({ ...v, recording_retention_hours: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="こちらに残す日数" hint="取り込んだ文字起こしを、取り込んだ日か議事録を最後に直した日の遅いほうから数えて消します。0 なら消しません">
+          <input
+            type="number"
+            min={0}
+            className="num w-24"
+            value={v.transcript_retention_days}
+            onChange={(e) => setV({ ...v, transcript_retention_days: Number(e.target.value) })}
           />
         </Field>
       </div>

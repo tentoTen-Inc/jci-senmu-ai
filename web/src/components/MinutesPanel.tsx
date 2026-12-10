@@ -14,12 +14,13 @@ type Section = {
   action_items: ActionItem[];
   for_absent: string | null;
 };
-type Segment = { start: string; speaker: string | null; speaker_by: string | null; text: string; screen: string | null; evidence: string | null };
+type Segment = { start: string; speaker: string | null; speaker_by: string | null; speaker_name: string | null; text: string; screen: string | null; evidence: string | null };
 type Unclear = { unclear_id: string; at: string; kind: string; question: string; context: string; status: string; answer: string | null; evidence: string | null };
 type Sensitive = { sensitive_id: string; at: string | null; kind: string; summary: string; include: boolean };
 type Send = { kind: string; channel: string; to_name: string | null; committee: string | null; text: string; sent_at: string | null; sent_by: string | null };
 type Minutes = {
   status: "queued" | "copying" | "transcribing" | "verifying" | "drafting" | "ready" | "failed";
+  source: string;
   recording_name: string | null;
   segments: Segment[];
   unclear: Unclear[];
@@ -38,6 +39,8 @@ type CommitteeDest = {
 };
 type View = {
   configured: boolean;
+  bot_configured?: boolean;
+  bot_transcript?: { status: string; utterances: number; detail: string | null } | null;
   attendees: { member_id: string; name: string; absent: boolean; nicknames: string[] }[];
   minutes: Minutes | null;
   names?: Record<string, string>;
@@ -143,6 +146,22 @@ export default function MinutesPanel({ eventId }: { eventId: string }) {
     if (await call("", { recording }, "議事録を作り始めました。数分〜10分ほどかかります。")) setRecording("");
   }
 
+  async function startFromBot() {
+    const ok = await confirm({
+      title: "会議ボットの文字起こしから議事録の案を作りますか？",
+      body: (
+        <>
+          <p>録画を読み取らず、会議ボットの発言者付きの文字起こしから、議案ごとの要点・意見・宿題の案を AI が作ります（数分）。</p>
+          <p className="mt-1">発言者は、Meet の参加者と会員の結び付け（「会議の進行」画面）で決まります。会館の端末から話した人は「話者不明」になります。</p>
+          {view?.minutes && <p className="mt-1 text-danger">今の案（直したところを含む）は新しい案に置き換わります。送った記録とドキュメントのリンクは残ります。</p>}
+        </>
+      ),
+      confirmLabel: "作る",
+      danger: !!view?.minutes,
+    });
+    if (ok) await call("/from-bot", undefined, "議事録の案を作り始めました。数分かかります。");
+  }
+
   async function save() {
     if (!draft) return;
     setBusy(true);
@@ -196,17 +215,37 @@ export default function MinutesPanel({ eventId }: { eventId: string }) {
       action={m && <Badge tone={m.status === "ready" ? "green" : m.status === "failed" ? "red" : "gray"}>{STEPS[m.status]}</Badge>}
     >
       {!view.configured && (
-        <p className="mb-3 text-sm text-hold">議事録を作る設定がまだありません（scripts/setup_minutes.sh）。</p>
+        <p className="mb-3 text-sm text-hold">
+          {view.bot_configured
+            ? "録画から作る設定（録画の一時置き場）がまだありません。会議ボットの文字起こしからは作れます（scripts/setup_minutes.sh）。"
+            : "議事録を作る設定がまだありません（scripts/setup_minutes.sh）。"}
+        </p>
       )}
       <p className="text-sm text-ink-sub">
-        Meet の録画から AI で議事録の案を作ります。音声でわからない所は、その時刻の画面（話している人の枠・共有画面の資料）も見て確かめます。
+        会議ボットの文字起こしか Meet の録画から、AI で議事録の案を作ります。録画からのときは、音声でわからない所をその時刻の画面（話している人の枠・共有画面の資料）も見て確かめられます。
         送るのは、確かめて直した後です。
       </p>
+      {view.bot_transcript && view.bot_transcript.status !== "none" && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-2xl bg-line-soft px-4 py-3 text-sm">
+          <span className="flex-1">
+            {view.bot_transcript.status === "done"
+              ? <>会議ボットの文字起こしがあります（{view.bot_transcript.utterances}発言・発言者付き）。録画を読み取らずに、早く安く案を作れます。</>
+              : view.bot_transcript.status === "requested"
+                ? <>会議ボットの文字起こしを作っています（会議が終わって数分で届きます）。</>
+                : <span className="text-ink-sub">会議ボットの文字起こし: {view.bot_transcript.detail ?? (view.bot_transcript.status === "deleted" ? "保存期間を過ぎて消しました" : "作れませんでした")}</span>}
+          </span>
+          {view.bot_transcript.status === "done" && (
+            <Button variant={m ? "secondary" : "primary"} onClick={startFromBot} disabled={busy || !view.bot_configured || working}>
+              会議ボットの文字起こしから作る
+            </Button>
+          )}
+        </div>
+      )}
       <div className="mt-3 flex flex-wrap items-end gap-2">
         <Field label="録画の Google ドライブの URL（ファイルかフォルダ）" className="min-w-[260px] flex-1">
           <input className="w-full" placeholder="https://drive.google.com/…" value={recording} onChange={(e) => setRecording(e.target.value)} />
         </Field>
-        <Button variant={m ? "secondary" : "primary"} onClick={start} disabled={busy || !recording.trim() || !view.configured || working}>
+        <Button variant={m || view.bot_transcript?.status === "done" ? "secondary" : "primary"} onClick={start} disabled={busy || !recording.trim() || !view.configured || working}>
           {m ? "作り直す" : "議事録を作る"}
         </Button>
       </div>
@@ -214,7 +253,7 @@ export default function MinutesPanel({ eventId }: { eventId: string }) {
       {m && (
         <div className="mt-3 rounded-2xl bg-gray-50 px-4 py-3 text-sm">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-ink-sub">録画:</span>
+            <span className="text-ink-sub">{m.source === "meeting_bot" ? "材料:" : "録画:"}</span>
             {view.recording_url ? (
               <a className="text-line-ink underline" href={view.recording_url} target="_blank" rel="noreferrer">{m.recording_name ?? "録画"}</a>
             ) : (
@@ -324,8 +363,12 @@ export default function MinutesPanel({ eventId }: { eventId: string }) {
             <ul className="mt-2 max-h-[480px] space-y-1 overflow-y-auto">
               {m.segments.map((s, i) => (
                 <li key={i} className="text-xs leading-relaxed">
-                  <a className="num text-line-ink underline" href={atUrl(view.recording_url, s.start)} target="_blank" rel="noreferrer">{s.start}</a>{" "}
-                  <b>{s.speaker ? names[s.speaker] : "（話者不明）"}</b>：{s.text}
+                  {view.recording_url ? (
+                    <a className="num text-line-ink underline" href={atUrl(view.recording_url, s.start)} target="_blank" rel="noreferrer">{s.start}</a>
+                  ) : (
+                    <span className="num text-ink-sub">{s.start}</span>
+                  )}{" "}
+                  <b>{s.speaker ? names[s.speaker] : s.speaker_name ? `（話者不明・${s.speaker_name}）` : "（話者不明）"}</b>：{s.text}
                   {s.evidence && <span className="ml-1 text-ink-faint">［{s.evidence}］</span>}
                 </li>
               ))}
