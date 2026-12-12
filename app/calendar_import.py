@@ -1,7 +1,8 @@
 """Googleカレンダー → システムの差分取込（F3-2 / docs/calendar-design.md §4.2〜§4.3）。
 
 tick（毎時）から呼ぶ。`events.list(syncToken)` で前回からの差分だけを取り、
-- 未リンクの時刻あり予定 → `draft` のイベントとして取込（勝手に配信・催促させない）
+- 未リンクの時刻あり予定 → `draft` のイベントとして取込（勝手に配信・催促させない）。
+  予定に Meet があれば `meet_url` に引き継ぐ（システム側で Meet を作り直さない）
 - リンク済み予定の変更 → etag が同じなら自分の反映の折り返しなので無視。
   違えば後勝ち（カレンダーの updated とシステムの updated_at を比較）
 - リンク済み予定の削除 → イベントを `cancelled` に（出欠データは保持）
@@ -16,7 +17,7 @@ from datetime import datetime, timedelta
 
 from . import gcal
 from .audit import write_audit
-from .calendar_sync import JST, LINK_KEY, push_event
+from .calendar_sync import JST, LINK_KEY, meet_from_calendar, push_event
 from .events import in_operation
 from .models import (
     Event,
@@ -166,14 +167,19 @@ def _apply_changed(repo: Repository, event: Event, item: dict, fields: dict,
         summary.skipped += 1  # 自分の反映の折り返し
         return
     cal_updated = _to_local(item["updated"]) if item.get("updated") else now
+    # カレンダー側の Meet は先に引き継ぐ（押し返しでも新しい Meet を頼まないように）
+    meet = meet_from_calendar(event, item, event.event_id)
     if event.updated_at is not None and event.updated_at > cal_updated:
         # システムの方が新しい → カレンダーをシステムの内容で上書きし直す（後勝ち）
-        push_event(repo, event)
+        push_event(repo, event.model_copy(update=meet))
         summary.pushed_back += 1
         return
     changed = {k: v for k, v in fields.items() if getattr(event, k) != v}
+    if meet:
+        changed["meet_url"] = meet["meet_url"]
     updated = event.model_copy(update={
         **changed,
+        **meet,
         "gcal_event_id": item.get("id"), "gcal_etag": item.get("etag"),
         "gcal_sync_state": GcalSyncState.synced, "gcal_synced_at": now, "gcal_error": None,
         "updated_at": cal_updated,
@@ -212,6 +218,9 @@ def _import_new(repo: Repository, item: dict, fields: dict, now: datetime,
         # 運用開始日（年度の始まり）より前の予定は取り込まない（翌年度の「27【…】」は取り込む）
         summary.skipped += 1
         return
+    # カレンダーに直接作った予定の Meet を引き継ぐ。空のままだと retry_pending が
+    # 新しい Meet を頼み、案内済みの URL が無効になる（docs/calendar-design.md §4.5）
+    event = event.model_copy(update=meet_from_calendar(None, item, event.event_id))
     repo.upsert_event(event)
     write_audit(repo, actor=ACTOR, action="event.import_from_gcal",
                 target=event.event_id, detail=event.title)

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app import gcal, main
 from app.calendar_import import parse_title, pull_changes
+from app.calendar_sync import retry_pending
 from app.deps import set_repo
 from app.models import (
     Event,
@@ -370,3 +371,112 @@ def test_tick_runs_pull_then_retry(repo, monkeypatch):
     assert res.status_code == 200
     assert order == ["pull", "retry"]
     assert res.json()["gcal"] == {"pull": {"x": 1}, "retry": {"y": 2}}
+
+
+# --------------------------------------------------------------------------- #
+# カレンダーに直接作った予定の Meet（docs/calendar-design.md §4.5）
+# --------------------------------------------------------------------------- #
+MEET_URL = "https://meet.google.com/abc-defg-hij"
+
+
+def _with_meet(item: dict, url: str = MEET_URL) -> dict:
+    code = url.rsplit("/", 1)[1]
+    return {**item, "hangoutLink": url, "conferenceData": {
+        "conferenceId": code,
+        "conferenceSolution": {"key": {"type": "hangoutsMeet"}},
+        "entryPoints": [{"entryPointType": "video", "uri": url}],
+    }}
+
+
+class FakeApi:
+    """gcal._request の代わり。Calendar API と Meet API の呼び出しを記録する。"""
+
+    def __init__(self, meet_fail: bool = False) -> None:
+        self.calendar: list[tuple[str, dict | None]] = []
+        self.meet: list[tuple[str, str]] = []
+        self.meet_fail = meet_fail
+
+    def __call__(self, method: str, url: str, body: dict | None = None) -> dict:
+        if url.startswith(gcal.MEET_API_BASE):
+            self.meet.append((method, url))
+            if self.meet_fail:
+                raise gcal.GcalError("Meet API 403", 403)
+            return {"name": "spaces/S1"} if method == "GET" else {}
+        self.calendar.append((method, body))
+        return {"id": "g1", "etag": '"e3"'}
+
+
+def _fake_api(monkeypatch, **kw) -> FakeApi:
+    api = FakeApi(**kw)
+    monkeypatch.setattr(gcal, "_request", api)
+    return api
+
+
+def test_imported_meet_is_kept_and_never_replaced(repo, monkeypatch):
+    """Meet 付きで直接作った予定を取り込んでも、tick で新しい Meet を頼まない。"""
+    api = _fake_api(monkeypatch)
+    _use(monkeypatch, {"items": [_with_meet(
+        _item("g9", "27【五役会】第1回五役会", datetime(2026, 11, 18, 19, 0)))],
+        "nextSyncToken": "t"})
+
+    assert pull_changes(repo, NOW)["created"] == 1
+    [event] = repo.list_events()
+    assert event.meet_url == MEET_URL
+    assert event.meet_auto_record  # 会議コードで自動録画を設定できた
+    assert api.meet[0] == ("GET", f"{gcal.MEET_API_BASE}/spaces/abc-defg-hij")
+
+    summary = retry_pending(repo, NOW)
+
+    assert summary["retried"] == 0
+    assert api.calendar == []  # カレンダー予定には触らない（Meet も説明も元のまま）
+    assert repo.get_event(event.event_id).meet_url == MEET_URL
+
+
+def test_imported_meet_retries_only_recording(repo, monkeypatch):
+    """録画の設定に失敗しても、tick では録画だけやり直し、予定は直さない。"""
+    api = _fake_api(monkeypatch, meet_fail=True)
+    _use(monkeypatch, {"items": [_with_meet(
+        _item("g9", "【五役会】第8回五役会", datetime(2026, 11, 18, 19, 0)))],
+        "nextSyncToken": "t"})
+    pull_changes(repo, NOW)
+    [event] = repo.list_events()
+    assert event.meet_url == MEET_URL and not event.meet_auto_record
+
+    assert retry_pending(repo, NOW) == {"retried": 1, "synced": 0, "failed": 1}
+    api.meet_fail = False
+    assert retry_pending(repo, NOW) == {"retried": 1, "synced": 1, "failed": 0}
+
+    event = repo.get_event(event.event_id)
+    assert event.meet_url == MEET_URL and event.meet_auto_record
+    assert api.calendar == []  # createRequest はもちろん、PATCH 自体を送らない
+    assert retry_pending(repo, NOW)["retried"] == 0
+
+
+def test_linked_event_picks_up_calendar_meet(repo, monkeypatch):
+    """取込済み（Meet 未記録）の予定がカレンダーで変わったら、その Meet を引き継ぐ。"""
+    api = _fake_api(monkeypatch)
+    repo.upsert_event(_linked_event())
+    _use(monkeypatch, {"items": [_with_meet(_item(
+        "g1", "【理事会】第8回理事会", datetime(2026, 10, 20, 19, 0), etag='"e2"',
+        location="体験交流館", jci_id="ev1", updated=NOW))], "nextSyncToken": "t"})
+
+    assert pull_changes(repo, NOW)["updated"] == 1
+    event = repo.get_event("ev1")
+    assert event.meet_url == MEET_URL and event.meet_auto_record
+    assert retry_pending(repo, NOW)["retried"] == 0
+    assert api.calendar == []
+
+
+def test_push_back_keeps_calendar_meet(repo, monkeypatch):
+    """システムが新しくて押し返すときも、カレンダーの Meet を置き換えない。"""
+    api = _fake_api(monkeypatch)
+    repo.upsert_event(_linked_event(updated_at=NOW))
+    _use(monkeypatch, {"items": [_with_meet(_item(
+        "g1", "【理事会】第8回理事会", datetime(2026, 10, 20, 19, 0), etag='"e2"',
+        location="古い会場", jci_id="ev1", updated=NOW - timedelta(hours=3)))],
+        "nextSyncToken": "t"})
+
+    assert pull_changes(repo, NOW)["pushed_back"] == 1
+    [(method, body)] = api.calendar
+    assert method == "PATCH" and "conferenceData" not in body
+    assert repo.get_event("ev1").meet_url == MEET_URL

@@ -123,6 +123,12 @@ tick に相乗りし、`events.list(syncToken=…)` で差分だけを取る。�
 **競合ルール（両方で編集された場合）**: タイトル・日時・場所は**後勝ち**（カレンダーの `updated` とシステムの `updated_at` を比較）。
 出欠・締切・対象範囲などカレンダーに無い項目は常にシステムが正なので競合しない。
 
+**Meet の引き継ぎ（2026-12-08 不具合修正）**: 予定に Meet（`hangoutLink`）が付いていれば、新規取込でもリンク済み予定の変更でも
+`Event.meet_url` に入れる（後勝ちで押し返すときも先に入れる）。カレンダーに直接作った Meet 付きの予定を空のまま取り込むと、
+tick の `retry_pending` が「Meet なし」とみなして `createRequest` を送り、**案内済みの Meet が新しい Meet に置き換わる**ため。
+引き継ぐときは `conferenceData.conferenceId` で自動録画を試す（§4.5）。予定から Meet が消えていてもシステムの記録は消さない
+（取込の経路からは新しい Meet を作らせない）。
+
 ### 4.3 ループ防止
 システムが反映した直後のカレンダー予定は、差分取得で「変更あり」として返ってくる。保存済み `gcal_etag` と一致すれば無視する。
 
@@ -166,6 +172,9 @@ tick に相乗りし、`events.list(syncToken=…)` で差分だけを取る。�
   `config.artifactConfig.recordingConfig.autoRecordingGeneration=ON` に更新する。できたら `Event.meet_auto_record=true`。
   失敗しても予定の反映は成功のまま（次の tick で録画の設定だけやり直す）。LOM 公式 Gmail は録画できる有料プラン。
 - 既存の予定: Meet・自動録画がまだの今後の予定は、tick（`retry_pending`）で近い順に1回20件まで付ける。
+  Meet はある（`meet_url` あり）が自動録画がまだの予定は、カレンダー予定を直さず（説明などを上書きせず）、
+  `meet_url` の会議コードで録画の設定だけやり直す。持ち主が LOM 公式 Gmail でない Meet は設定できないことがある。
+- カレンダーに直接作った Meet 付きの予定は、その Meet を引き継ぐ（§4.2）。システム側で作り直さない。
 - 中止した予定はカレンダーから消すので、Meet の記録も消す。
 
 ## 5. 操作の入口
