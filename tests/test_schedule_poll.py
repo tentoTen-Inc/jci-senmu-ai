@@ -271,3 +271,80 @@ def test_duplicate_candidates_are_rejected(repo):
             "candidates": [{"start": "2027-01-21T00:00:00", "all_day": True},
                            {"start": "2027-01-21T10:00:00", "all_day": True}]}
     assert admin.post("/api/polls", json=body).status_code == 400
+
+
+# ---------------------------------------------------------------- 候補日を足す
+def _add(poll_id, candidates, **extra):
+    return admin.post(f"/api/polls/{poll_id}/candidates",
+                      json={"candidates": candidates} | extra)
+
+
+def test_add_candidates_keeps_answers_and_sorts(repo, pushed):
+    poll_id = _create(title="2027京都会議", candidates=ALL_DAY)["poll"]["poll_id"]
+    _answer(poll_id, "tok-sed", {"c1": "ok", "c2": "ng"})
+    res = _add(poll_id, [{"start": "2027-01-20T09:30:00", "all_day": True}])
+    assert res.status_code == 200, res.text
+    data = res.json()
+    # 既存の ID は回答に使われているので変えず、新しい候補は空いている ID で日付順に並べる
+    assert [(c["candidate_id"], c["label"]) for c in data["candidates"]] == [
+        ("c3", "1/20(水)"), ("c1", "1/21(木)"), ("c2", "1/22(金)")]
+    assert repo.get_poll(poll_id).candidates[0].start.isoformat() == "2027-01-20T00:00:00"
+    row = next(r for r in data["rows"] if r["member_id"] == "m2")
+    assert row["answers"] == {"c1": "ok", "c2": "ng"}
+    assert data["incomplete"] == ["江口 隆之"]
+    assert "江口 隆之" not in data["pending"]
+    assert pushed == []  # まだ案内していないので送らない
+    assert any(a.action == "poll.add_candidates" for a in repo.list_audit())
+
+    # 本人は足した日にも答えれば回答し直せる（足した日が空欄のままでは送れない）
+    assert _answer(poll_id, "tok-sed", {"c1": "ok", "c2": "ng"}).status_code == 400
+    assert _answer(poll_id, "tok-sed", {"c1": "ok", "c2": "ng", "c3": "maybe"}).status_code == 200
+    assert admin.get(f"/api/polls/{poll_id}").json()["incomplete"] == []
+
+
+def test_add_candidates_after_announce_notifies_group(repo, pushed):
+    poll_id = _create()["poll"]["poll_id"]
+    admin.post(f"/api/polls/{poll_id}/announce")
+    pushed.clear()
+    res = _add(poll_id, [{"start": "2026-11-04T19:30:00"}])
+    assert res.status_code == 200, res.text
+    (to, msgs), = pushed
+    assert to == GROUP
+    text, flex = msgs[0].text, str(msgs[1].to_dict())
+    assert "候補日に 11/4(水) 19:30〜 を追加しました" in text
+    assert "すでに回答済みの方も" in text and "締切: 10月26日" in text
+    assert "・11/4(水) 19:30〜" in flex and "・11/5(木) 19:00〜" in flex
+
+
+def test_add_candidates_without_notify_sends_nothing(repo, pushed):
+    poll_id = _create()["poll"]["poll_id"]
+    admin.post(f"/api/polls/{poll_id}/announce")
+    pushed.clear()
+    assert _add(poll_id, [{"start": "2026-11-04T19:00:00"}], notify=False).status_code == 200
+    assert pushed == []
+
+
+def test_add_candidates_validation(repo, pushed):
+    poll_id = _create()["poll"]["poll_id"]
+    # 既存と同じ日時・追加分どうしの重複
+    assert _add(poll_id, [{"start": "2026-11-05T19:00:00"}]).status_code == 400
+    assert _add(poll_id, [{"start": "2026-11-04T19:00:00"},
+                          {"start": "2026-11-04T19:00:00"}]).status_code == 400
+    # 合わせて 10 件まで
+    many = [{"start": f"2026-11-{d:02d}T19:00:00"} for d in range(10, 19)]
+    assert _add(poll_id, many).status_code == 400
+    assert _add(poll_id, []).status_code == 422
+    admin.post(f"/api/polls/{poll_id}/close")
+    assert _add(poll_id, [{"start": "2026-11-04T19:00:00"}]).status_code == 409
+    assert len(repo.get_poll(poll_id).candidates) == 2
+
+
+def test_remind_includes_members_missing_added_candidates(repo, pushed):
+    poll_id = _create()["poll"]["poll_id"]
+    _answer(poll_id, "tok-sed", {"c1": "ok", "c2": "ok"})
+    _add(poll_id, [{"start": "2026-11-04T19:00:00"}], notify=False)
+    res = admin.post(f"/api/polls/{poll_id}/remind")
+    assert res.json()["reminded"] == ["青木 一郎", "上田 浩二", "江口 隆之"]
+    text = pushed[0][1][0].text
+    assert "未回答の方: 青木 一郎さん・上田 浩二さん" in text
+    assert "追加した候補日が未回答の方: 江口 隆之さん" in text

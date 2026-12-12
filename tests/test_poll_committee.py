@@ -229,3 +229,19 @@ def test_liff_create_committee_requires_known_committee(repo):
     res = public.post("/liff/api/ops/polls", headers={"Authorization": "Bearer tok-sed"},
                       json=body)
     assert res.status_code == 400 and repo.list_polls() == []
+
+
+def test_add_candidates_then_remind_individually(repo, pushed):
+    poll_id = _create()["poll"]["poll_id"]
+    cid = repo.get_poll(poll_id).candidates[0].candidate_id
+    public.put(f"/liff/api/polls/{poll_id}/response",
+               headers={"Authorization": "Bearer tok-chair"}, json={"answers": {cid: "ok"}})
+    res = admin.post(f"/api/polls/{poll_id}/candidates",
+                     json={"candidates": [{"start": "2026-12-01T19:00:00"}]})
+    assert res.status_code == 200, res.text
+    assert pushed == []  # 案内前なので送らない
+    assert admin.post(f"/api/polls/{poll_id}/remind").status_code == 200
+    by_to = {to: msgs[0].text for to, msgs in pushed}
+    assert set(by_to) == {"U_chair", "U_dual", "U_vp"}
+    assert "追加した候補日の回答をまだいただいていません" in by_to["U_chair"]
+    assert "まだ回答をいただいていません" in by_to["U_vp"]

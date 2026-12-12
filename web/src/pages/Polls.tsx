@@ -52,6 +52,8 @@ type Summary = {
   others: Row[];
   counts: Record<string, Record<Answer, number>>;
   pending: string[];
+  /** 回答はあるが、あとから足した候補日に答えていない人 */
+  incomplete?: string[];
   liff_url: string | null;
   destination?: Destination;
 };
@@ -526,6 +528,142 @@ function CreateForm({
   );
 }
 
+// ---------------------------------------------------------------- 候補日を足す
+const MAX_CANDIDATES = 10;
+
+function AddCandidates({
+  s,
+  dest,
+  canSend,
+  onCancel,
+  onAdded,
+}: {
+  s: Summary;
+  dest: string;
+  canSend: boolean;
+  onCancel: () => void;
+  onAdded: () => Promise<void>;
+}) {
+  const { confirm, toast } = useUi();
+  const p = s.poll;
+  // 今の候補に合わせる（日付だけで聞いているなら時刻の欄を出さない）
+  const allDay = s.candidates.length > 0 && s.candidates.every((c) => c.all_day);
+  const lastStart = s.candidates[s.candidates.length - 1]?.start.slice(11, 16) || "19:00";
+  const [cands, setCands] = useState<Cand[]>([newCand(lastStart)]);
+  const [notify, setNotify] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const room = MAX_CANDIDATES - s.candidates.length;
+  const announced = !!p.announced_at;
+  const send = announced && notify && canSend;
+
+  function setCand(i: number, patch: Partial<Cand>) {
+    setCands((xs) => xs.map((c, j) => (j === i ? { ...c, ...patch } : c)));
+  }
+
+  async function add() {
+    setProblem(null);
+    const filled = cands.filter((c) => c.date);
+    if (filled.length === 0) return setProblem("足す候補日を入力してください。");
+    if (!allDay && filled.some((c) => !c.start)) return setProblem("開始時刻を入力してください。");
+    if (!allDay && filled.some((c) => c.end && c.end <= c.start)) return setProblem("終了時刻は開始時刻より後にしてください。");
+    const key = (date: string, start: string) => (allDay ? date : `${date}T${start}`);
+    const have = new Set(s.candidates.map((c) => (allDay ? c.start.slice(0, 10) : c.start.slice(0, 16))));
+    const keys = filled.map((c) => key(c.date, c.start));
+    if (new Set(keys).size !== keys.length || keys.some((k) => have.has(k)))
+      return setProblem("同じ候補日時が重なっています。");
+    if (filled.length > room) return setProblem(`候補日は合わせて ${MAX_CANDIDATES} 件までです。`);
+
+    const body = {
+      candidates: filled.map((c) =>
+        allDay
+          ? { start: `${c.date}T00:00`, end: null, all_day: true }
+          : { start: `${c.date}T${c.start}`, end: c.end ? `${c.date}T${c.end}` : null },
+      ),
+      notify: send,
+    };
+    if (send) {
+      const ok = await confirm({
+        title: "候補日を足して、案内をもう一度送りますか？",
+        body: (
+          <>
+            送り先: <b className="text-ink">{dest}</b>
+            <br />
+            「候補日に〇〇を追加しました。すでに回答済みの方も、追加した日の回答をお願いします」という一言と、
+            候補日 {s.candidates.length + filled.length} 件の案内を送ります。
+            <br />
+            LINE への送信は取り消せません。送り先をよく確かめてください。
+          </>
+        ),
+        confirmLabel: `足して${dest}に送る`,
+      });
+      if (!ok) return;
+    }
+    setBusy(true);
+    try {
+      await api(`/polls/${p.poll_id}/candidates`, { method: "POST", body: JSON.stringify(body) });
+      toast(send ? `候補日を足して、${dest}に案内を送りました` : "候補日を足しました");
+      await onAdded();
+    } catch (e) {
+      toast((e as Error).message, "error");
+      await onAdded(); // 「足したが送れなかった」ときも表を最新にする
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-4 rounded-2xl border border-gray-200 px-4 py-3">
+      <div className="mb-2 font-bold">候補日を足す</div>
+      <p className="mb-3 text-xs text-ink-sub">
+        回答済みの方の回答はそのまま残り、足した日だけ空欄になります（本人が LINE から答え直せます）。
+        {allDay ? "日付だけで聞いているので、時刻は入れません。" : ""}
+      </p>
+      <div className="space-y-2">
+        {cands.map((c, i) => (
+          <div key={i} className="flex flex-wrap items-center gap-2">
+            <input type="date" aria-label={`足す候補${i + 1}の日付`} value={c.date}
+              onChange={(e) => setCand(i, { date: e.target.value })} />
+            {!allDay && (
+              <>
+                <input type="time" aria-label={`足す候補${i + 1}の開始時刻`} className="w-28" value={c.start}
+                  onChange={(e) => setCand(i, { start: e.target.value })} />
+                <span className="text-sm text-ink-sub">〜</span>
+                <input type="time" aria-label={`足す候補${i + 1}の終了時刻`} className="w-28" value={c.end}
+                  onChange={(e) => setCand(i, { end: e.target.value })} />
+              </>
+            )}
+            <Button size="sm" variant="danger" disabled={cands.length <= 1}
+              onClick={() => setCands(cands.filter((_, j) => j !== i))}>
+              削除
+            </Button>
+          </div>
+        ))}
+      </div>
+      <Button size="sm" variant="ghost" className="mt-2" disabled={cands.length >= room}
+        onClick={() => setCands([...cands, newCand(cands[cands.length - 1]?.start || lastStart)])}>
+        ＋ もう1件
+      </Button>
+      <span className="ml-2 text-xs text-ink-faint">あと {room} 件まで</span>
+      {announced ? (
+        <label className="mt-3 flex items-center gap-2">
+          <input type="checkbox" checked={notify} disabled={!canSend} onChange={(e) => setNotify(e.target.checked)} />
+          <span>足したことを{dest}に知らせ、案内をもう一度送る</span>
+        </label>
+      ) : (
+        <div className="mt-3 text-xs text-ink-sub">まだ案内していないので、LINE には何も送りません。</div>
+      )}
+      {problem && <ErrorNote>{problem}</ErrorNote>}
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
+        <Button onClick={onCancel}>やめる</Button>
+        <Button variant="primary" disabled={busy} onClick={add}>
+          {send ? `足して${dest}に送る` : "足す（LINE には送りません）"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- 詳細
 function PollDetail({
   s,
@@ -541,7 +679,10 @@ function PollDetail({
   const { confirm, toast } = useUi();
   const [busy, setBusy] = useState(false);
   const [notify, setNotify] = useState(true);
+  const [adding, setAdding] = useState(false);
   const p = s.poll;
+  const incomplete = s.incomplete ?? [];
+  const waiting = [...s.pending, ...incomplete];
   const lead = leadingId(s);
   const answered = s.rows.length - s.pending.length;
   const allRows = [...s.rows, ...s.others];
@@ -588,14 +729,20 @@ function PollDetail({
   }
   async function remind() {
     const ok = await confirm({
-      title: `未回答の ${s.pending.length} 人に催促しますか？`,
+      title: `未回答の ${waiting.length} 人に催促しますか？`,
       body: (
         <>
           送り先: {where}
           <br />
           {individual
-            ? <>次の方それぞれに、個別トークで回答をお願いします: {s.pending.join("・")}</>
-            : <>グループの中で、次の方に名前を挙げて回答をお願いします: {s.pending.join("・")}</>}
+            ? <>次の方それぞれに、個別トークで回答をお願いします: {waiting.join("・")}</>
+            : <>グループの中で、次の方に名前を挙げて回答をお願いします: {waiting.join("・")}</>}
+          {incomplete.length > 0 && (
+            <>
+              <br />
+              （うち {incomplete.join("・")} は、追加した候補日だけ未回答です）
+            </>
+          )}
           <br />
           LINE への送信は取り消せません。
         </>
@@ -604,7 +751,7 @@ function PollDetail({
     });
     if (ok)
       run("remind", undefined, (r) => {
-        const n = (r as { reminded?: string[] }).reminded?.length ?? s.pending.length;
+        const n = (r as { reminded?: string[] }).reminded?.length ?? waiting.length;
         return `${n} 人に催促しました`;
       });
   }
@@ -675,14 +822,29 @@ function PollDetail({
               <Button variant="primary" disabled={busy || !canSend} onClick={announce}>{individual ? "個別に案内する" : "グループに案内する"}</Button>
             ) : (
               <>
-                <Button variant="primary" disabled={busy || !canSend || s.pending.length === 0} onClick={remind}>
-                  未回答者に催促する{s.pending.length ? `（${s.pending.length}人）` : ""}
+                <Button variant="primary" disabled={busy || !canSend || waiting.length === 0} onClick={remind}>
+                  未回答者に催促する{waiting.length ? `（${waiting.length}人）` : ""}
                 </Button>
                 <Button disabled={busy || !canSend} onClick={announce}>もう一度案内する</Button>
               </>
             )}
+            <Button disabled={busy || adding || s.candidates.length >= MAX_CANDIDATES} onClick={() => setAdding(true)}>
+              候補日を足す
+            </Button>
             <Button variant="ghost" disabled={busy} onClick={close}>締め切る</Button>
           </div>
+        )}
+        {p.status === "open" && adding && (
+          <AddCandidates
+            s={s}
+            dest={dest}
+            canSend={canSend}
+            onCancel={() => setAdding(false)}
+            onAdded={async () => {
+              setAdding(false);
+              await onChanged();
+            }}
+          />
         )}
         {p.status === "open" && !canSend && (
           <div className="mt-3 rounded-2xl bg-danger-soft px-4 py-3 text-sm text-danger">
@@ -722,6 +884,9 @@ function PollDetail({
             <div className="mt-1 text-xs text-ink-sub">
               未回答: {s.pending.length ? s.pending.join("・") : "なし（全員回答済み）"}
             </div>
+            {incomplete.length > 0 && (
+              <div className="mt-1 text-xs text-hold">追加した候補日が未回答: {incomplete.join("・")}</div>
+            )}
           </div>
         </div>
 

@@ -69,11 +69,16 @@ class PollCreate(BaseModel):
     fiscal_year: int | None = Field(default=None, ge=2000, le=2099)
     location: str | None = None
     audience: str | None = None
-    candidates: list[CandidateIn] = Field(min_length=1, max_length=10)
+    candidates: list[CandidateIn] = Field(min_length=1, max_length=sp.MAX_CANDIDATES)
     target_scope: TargetScope = TargetScope()
     #: 案内先のグループ。委員会あてで空なら、連携済みの対象者に個別に送る
     group_id: str | None = None
     deadline: datetime | None = None
+
+
+class AddCandidatesIn(BaseModel):
+    candidates: list[CandidateIn] = Field(min_length=1, max_length=sp.MAX_CANDIDATES)
+    notify: bool = True  # 案内済みなら「候補日を追加しました」と案内をもう一度送る
 
 
 class DecideIn(BaseModel):
@@ -160,6 +165,20 @@ def announce_poll(poll_id: str,
     try:
         poll = sp.announce(repo, _get(poll_id), _actor(x_goog_authenticated_user_email),
                            datetime.now())
+    except sp.PollError as exc:
+        raise _error(exc) from exc
+    return sp.summary(repo, poll)
+
+
+@router.post("/polls/{poll_id}/candidates")
+def add_poll_candidates(poll_id: str, payload: AddCandidatesIn,
+                        x_goog_authenticated_user_email: str | None = Header(default=None)):
+    repo = get_repo()
+    new = [(c.start, c.end, c.all_day) for c in (c.normalized() for c in payload.candidates)]
+    try:
+        poll = sp.add_candidates(repo, _get(poll_id), new,
+                                 _actor(x_goog_authenticated_user_email), datetime.now(),
+                                 notify=payload.notify)
     except sp.PollError as exc:
         raise _error(exc) from exc
     return sp.summary(repo, poll)
