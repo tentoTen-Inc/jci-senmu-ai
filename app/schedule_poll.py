@@ -49,6 +49,7 @@ logger = logging.getLogger("jci-agent.schedule_poll")
 VERIFY_URL = "https://api.line.me/oauth2/v2.1/verify"
 LINE_API = "https://api.line.me/v2/bot"
 COMMENT_MAX = 200
+MAX_CANDIDATES = 10  # 作成時（polls_api.PollCreate）と候補日を足すときの上限
 _TOKEN_TTL = 300  # 秒。IDトークン検証結果のキャッシュ
 _MEMBER_TTL = 600  # 秒。グループのメンバー確認のキャッシュ
 _token_cache: dict[str, tuple[float, dict]] = {}
@@ -332,6 +333,13 @@ def save_response(repo: Repository, poll: SchedulePoll, user_id: str, display_na
 # --------------------------------------------------------------------------- #
 # 管理（集計・送信・決定）
 # --------------------------------------------------------------------------- #
+def _incomplete(poll: SchedulePoll, targets: list[Member],
+                by_member: dict[str | None, PollResponse]) -> list[Member]:
+    ids = {c.candidate_id for c in poll.candidates}
+    return [m for m in targets
+            if m.member_id in by_member and not ids <= set(by_member[m.member_id].answers)]
+
+
 def summary(repo: Repository, poll: SchedulePoll) -> dict:
     """会員×候補日の表・候補日ごとの集計・未回答者。"""
     targets = target_members(repo, poll)
@@ -365,6 +373,8 @@ def summary(repo: Repository, poll: SchedulePoll) -> dict:
         "others": others,
         "counts": counts,
         "pending": [m.name for m in targets if m.member_id not in by_member],
+        # 回答はあるが、あとから足した候補日に答えていない人
+        "incomplete": [m.name for m in _incomplete(poll, targets, by_member)],
         "liff_url": liff_url(poll.poll_id) if is_configured() else None,
         "destination": destination(repo, poll),
     }
@@ -400,9 +410,17 @@ def announce_message(poll: SchedulePoll) -> Message:
                        contents=FlexContainer.from_dict(bubble))
 
 
-def remind_text(poll: SchedulePoll, pending: list[str]) -> str:
-    lines = [f"【日程調整のお願い】{poll.title}",
-             f"未回答の方: {'・'.join(f'{n}さん' for n in pending)}"]
+def _san(names: list[str]) -> str:
+    return "・".join(f"{n}さん" for n in names)
+
+
+def remind_text(poll: SchedulePoll, pending: list[str],
+                incomplete: list[str] | None = None) -> str:
+    lines = [f"【日程調整のお願い】{poll.title}"]
+    if pending:
+        lines.append(f"未回答の方: {_san(pending)}")
+    if incomplete:
+        lines.append(f"追加した候補日が未回答の方: {_san(incomplete)}")
     if poll.deadline:
         lines.append(f"締切: {month_day_time(poll.deadline)}")
     lines.append(f"回答はこちら: {liff_url(poll.poll_id)}")
@@ -419,11 +437,22 @@ def decided_text(poll: SchedulePoll) -> str:
     return f"【日程決定】{poll.title}\n{when}{place}に決まりました。ご回答ありがとうございました。"
 
 
-def remind_personal_text(poll: SchedulePoll) -> str:
-    lines = [f"【日程調整のお願い】{poll.title}", "まだ回答をいただいていません。"]
+def remind_personal_text(poll: SchedulePoll, partial: bool = False) -> str:
+    ask = ("追加した候補日の回答をまだいただいていません。" if partial
+           else "まだ回答をいただいていません。")
+    lines = [f"【日程調整のお願い】{poll.title}", ask]
     if poll.deadline:
         lines.append(f"締切: {month_day_time(poll.deadline)}")
     lines.append(f"回答はこちら: {liff_url(poll.poll_id)}")
+    return "\n".join(lines)
+
+
+def added_text(poll: SchedulePoll, added: list[PollCandidate]) -> str:
+    lines = [f"【日程調整】{poll.title}",
+             f"候補日に {'・'.join(label_of(c) for c in added)} を追加しました。",
+             "すでに回答済みの方も、追加した日の回答をお願いします。"]
+    if poll.deadline:
+        lines.append(f"締切: {month_day_time(poll.deadline)}")
     return "\n".join(lines)
 
 
@@ -478,20 +507,85 @@ def remind(repo: Repository, poll: SchedulePoll, actor: str, now: datetime) -> l
         raise PollError(400, "LIFF が未設定です（LIFF_ID・LINE_LOGIN_CHANNEL_ID）。")
     if poll.status != PollStatus.open:
         raise PollError(409, "受付中の日程調整だけ催促できます。")
-    pending = summary(repo, poll)["pending"]
-    if not pending:
+    s = summary(repo, poll)
+    pending, incomplete = s["pending"], s["incomplete"]
+    if not pending and not incomplete:
         raise PollError(409, "未回答の方はいません。")
     if poll.group_id:
-        _send(poll.group_id, [TextMessage(text=remind_text(poll, pending))])
+        _send(poll.group_id, [TextMessage(text=remind_text(poll, pending, incomplete))])
     else:
         # 個別に送るときは、他の人の名前を並べず本人へのお願いにする
-        answered = {r.member_id for r in repo.list_poll_responses(poll.poll_id) if r.member_id}
-        waiting = [m for m in target_members(repo, poll) if m.member_id not in answered]
-        _send_individually(waiting, [TextMessage(text=remind_personal_text(poll))])
+        targets = target_members(repo, poll)
+        by_member = {r.member_id: r for r in repo.list_poll_responses(poll.poll_id)
+                     if r.member_id}
+        waiting = [m for m in targets if m.member_id not in by_member]
+        partial = _incomplete(poll, targets, by_member)
+        sent, failure = False, None
+        for members, text in ((waiting, remind_personal_text(poll)),
+                              (partial, remind_personal_text(poll, partial=True))):
+            if not members:
+                continue
+            try:
+                _send_individually(members, [TextMessage(text=text)])
+                sent = True
+            except PollError as exc:
+                failure = exc
+        if not sent and failure is not None:
+            raise failure
     repo.save_poll(poll.model_copy(update={"reminded_at": now}))
+    reminded = pending + incomplete
     write_audit(repo, actor=actor, action="poll.remind", target=poll.poll_id,
-                detail="・".join(pending))
-    return pending
+                detail="・".join(reminded))
+    return reminded
+
+
+def add_candidates(repo: Repository, poll: SchedulePoll,
+                   new: list[tuple[datetime, datetime | None, bool]], actor: str,
+                   now: datetime, *, notify: bool = True) -> SchedulePoll:
+    """受付中の日程調整に候補日を足す。回答済みの人の回答はそのまま残る（足した日だけ空欄）。
+
+    `notify` で、案内済みならグループ（無ければ対象者の個別トーク）に
+    「候補日を追加しました」と案内（Flex）をもう一度送る。まだ案内していなければ送らない。
+    """
+    if poll.status != PollStatus.open:
+        raise PollError(409, "受付中の日程調整だけ候補日を足せます。")
+    if not new:
+        raise PollError(400, "足す候補日を入力してください。")
+    keys = [(start, all_day) for start, _, all_day in new]
+    if len(set(keys)) != len(keys) or set(keys) & {(c.start, c.all_day) for c in poll.candidates}:
+        raise PollError(400, "同じ候補日時が重なっています。")
+    if len(poll.candidates) + len(new) > MAX_CANDIDATES:
+        raise PollError(400, f"候補日は {MAX_CANDIDATES} 件までです。")
+    send = notify and poll.announced_at is not None
+    if send and not is_configured():
+        raise PollError(400, "LIFF が未設定です（LIFF_ID・LINE_LOGIN_CHANNEL_ID）。")
+
+    used = {c.candidate_id for c in poll.candidates}
+    added: list[PollCandidate] = []
+    i = 0
+    for start, end, all_day in sorted(new, key=lambda c: c[0]):
+        while new_candidate_id(i) in used:  # 既存の ID は回答に使われているので変えない
+            i += 1
+        used.add(new_candidate_id(i))
+        added.append(PollCandidate(candidate_id=new_candidate_id(i), start=start, end=end,
+                                   all_day=all_day))
+    poll = poll.model_copy(update={
+        "candidates": sorted([*poll.candidates, *added], key=lambda c: c.start)})
+    repo.save_poll(poll)
+    labels = "・".join(label_of(c) for c in added)
+    write_audit(repo, actor=actor, action="poll.add_candidates", target=poll.poll_id,
+                detail=f"{poll.title} {labels}")
+    if send:
+        try:
+            _deliver(repo, poll, [TextMessage(text=added_text(poll, added)),
+                                  announce_message(poll)])
+        except PollError as exc:
+            raise PollError(exc.status, f"候補日は足しましたが、{exc.message}") from exc
+        poll = poll.model_copy(update={"announced_at": now})
+        repo.save_poll(poll)
+        write_audit(repo, actor=actor, action="poll.announce", target=poll.poll_id,
+                    detail=f"{poll.title}（候補日 {labels} を追加）")
+    return poll
 
 
 #: 決定した候補日への回答 → 出欠。△は決めつけず未回答のまま（本人に答えてもらう）
