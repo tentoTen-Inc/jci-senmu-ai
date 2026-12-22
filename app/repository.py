@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol
 
@@ -193,6 +195,14 @@ class Repository(Protocol):
     # --- 議事録 ---
     def save_minutes(self, minutes: MeetingMinutes) -> None: ...
     def save_meeting_bot(self, bot: MeetingBot) -> None: ...
+    def update_meeting_bot(self, event_id: str,
+                           change: Callable[[MeetingBot], bool]) -> MeetingBot | None:
+        """最新の記録を読んで change で直し、ほかの更新と取り合わずに書く（無ければ None）。
+
+        change は記録をその場で直し、書くなら True を返す。取り合いでやり直すことがあるので、
+        通信・送信など外に影響することを change の中でしない。
+        """
+        ...
     def get_meeting_bot(self, event_id: str) -> MeetingBot | None: ...
     def get_meeting_bot_by_bot_id(self, bot_id: str) -> MeetingBot | None: ...
     def list_meeting_bots(self) -> list[MeetingBot]: ...
@@ -255,6 +265,7 @@ class InMemoryRepository:
         self._dispatches: dict[str, MeetingDispatch] = {}
         self._minutes: dict[str, MeetingMinutes] = {}
         self._meeting_bots: dict[str, MeetingBot] = {}
+        self._meeting_bot_lock = threading.RLock()
         self._meeting_bot_transcripts: dict[str, MeetingBotTranscript] = {}
         self._meeting_bot_webhooks: dict[str, MeetingBotWebhook] = {}
         self._meeting_bot_participants: dict[tuple[str, str], MeetingBotParticipant] = {}
@@ -656,6 +667,14 @@ class InMemoryRepository:
 
     def save_meeting_bot(self, bot: MeetingBot) -> None:
         self._meeting_bots[bot.event_id] = bot.model_copy(deep=True)
+
+    def update_meeting_bot(self, event_id: str,
+                           change: Callable[[MeetingBot], bool]) -> MeetingBot | None:
+        with self._meeting_bot_lock:
+            bot = self.get_meeting_bot(event_id)
+            if bot is not None and change(bot):
+                self.save_meeting_bot(bot)
+            return bot
 
     def get_meeting_bot(self, event_id: str) -> MeetingBot | None:
         bot = self._meeting_bots.get(event_id)

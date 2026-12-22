@@ -765,12 +765,19 @@ def _current(repo: Repository, event: Event, now: datetime) -> MeetingMinutes | 
 
 def _recording_start(repo: Repository, event_id: str,
                      transcript: MeetingBotTranscript) -> datetime | None:
-    """会議ボットの録音が始まった時刻（発言の絶対時刻から。無ければボットが入った時刻）。"""
+    """会議ボットの録音が始まった時刻。
+
+    Recall の会議後の文字起こしには発言の絶対時刻が無いので、ふだんは録音の開始の知らせの時刻。
+    その記録が無い会議は、ボットが入った時刻、最初の参加者の入室（録音の開始と同じ頃）で代える。
+    """
     for u in transcript.utterances:
         if u.at is not None and u.start is not None:
             return u.at - timedelta(seconds=u.start)
     bot = repo.get_meeting_bot(event_id)
-    return bot.joined_at if bot else None
+    if bot and (bot.recording_started_at or bot.joined_at):
+        return bot.recording_started_at or bot.joined_at
+    return min((e.at for p in repo.list_meeting_bot_participants(event_id) if not p.room
+                for e in p.events), default=None)
 
 
 def _agenda_proposals(repo: Repository, event_id: str) -> list[tuple[datetime, str | None]]:

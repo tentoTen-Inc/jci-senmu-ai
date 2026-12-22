@@ -397,6 +397,7 @@ class RecallProvider:
             status = STATUS_MAP.get(code)
             return [BotEvent(kind="status" if status else "other", bot_id=bot_id, at=at,
                              status=status, detail=f"{code}{f' ({sub})' if sub else ''}",
+                             recording_started=code == "in_call_recording",
                              event_id=_event_key(event, bot_id, inner), data=inner)]
         if event in ARTIFACT_KINDS:
             sub = inner.get("sub_code")

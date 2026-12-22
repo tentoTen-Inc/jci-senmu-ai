@@ -638,6 +638,8 @@ class MeetingBot(BaseModel):
     created_at: datetime
     updated_at: datetime
     joined_at: datetime | None = None
+    #: 録音が始まった業者の時刻。発言の「録音の開始からの秒」を実際の時刻に直すのに使う
+    recording_started_at: datetime | None = None
     left_at: datetime | None = None
     #: 業者の状態コード・理由（失敗の原因の表示用）
     status_detail: str | None = None
@@ -673,7 +675,8 @@ class Utterance(BaseModel):
     start: float | None = None
     end: float | None = None
     text: str
-    #: 話し始めた時刻（業者の絶対時刻を日本時間に直したもの。進行表の議題と突き合わせる）
+    #: 話し始めた時刻（業者の絶対時刻を日本時間に直したもの）。Recall の会議後の文字起こしでは
+    #: 必ず空なので、そのときは録音の開始時刻（MeetingBot.recording_started_at）＋ start で求める
     at: datetime | None = None
 
 
