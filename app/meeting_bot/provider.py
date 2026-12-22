@@ -50,6 +50,8 @@ class BotEvent:
     status: MeetingBotStatus | None = None
     #: 業者の状態コード・理由（表示・知らせ用）
     detail: str | None = None
+    #: 録音が始まった知らせか（kind=status。at が録音の開始時刻になる）
+    recording_started: bool = False
     #: 録音・文字起こしの ID（recording_* / transcript_* のとき）
     recording_id: str | None = None
     transcript_id: str | None = None

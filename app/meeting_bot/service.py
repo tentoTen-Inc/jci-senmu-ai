@@ -139,9 +139,14 @@ def _cancel(repo: Repository, bot: MeetingBot, now: datetime,
             provider.cancel(bot.bot_id)
         elif bot.status != MeetingBotStatus.requested:
             provider.leave(bot.bot_id)
-    bot.status = MeetingBotStatus.cancelled
-    bot.updated_at = now
-    repo.save_meeting_bot(bot)
+
+    def change(b: MeetingBot) -> bool:
+        if b.status in TERMINAL:
+            return False  # 業者に頼んでいる間に、退出の知らせが先に届いた
+        b.status = MeetingBotStatus.cancelled
+        b.updated_at = now
+        return True
+    repo.update_meeting_bot(bot.event_id, change)
 
 
 def reconcile_intent(repo: Repository, bot: MeetingBot, setting: MeetingBotSetting,
@@ -254,11 +259,21 @@ def leave(repo: Repository, event_id: str, now: datetime,
 def _notify_once(repo: Repository, bot: MeetingBot, key: str, text: str,
                  now: datetime, *, urgent: bool = False) -> None:
     """urgent は会議の最中の知らせ（待合室・入れない）。夜の会議でも静音時間で止めない。"""
-    if key in bot.notified:
+    if key in (repo.get_meeting_bot(bot.event_id) or bot).notified:
         return
-    if notify_sed(repo, text, now, kind="meeting_bot", urgent=urgent):
+    if not notify_sed(repo, text, now, kind="meeting_bot", urgent=urgent):
+        return
+
+    def mark(b: MeetingBot) -> bool:
+        if key in b.notified:
+            return False
+        b.notified.append(key)
+        return True
+    # 送信には数十秒かかることがあり、その間にほかの Webhook が状態を進める。手元の bot を丸ごと
+    # 保存すると古い状態に戻る（本番で「参加中」が「待合室」に戻った）ので、印だけを足す
+    repo.update_meeting_bot(bot.event_id, mark)
+    if key not in bot.notified:
         bot.notified.append(key)
-        repo.save_meeting_bot(bot)
 
 
 def _title(repo: Repository, bot: MeetingBot) -> str:
@@ -269,22 +284,36 @@ def _title(repo: Repository, bot: MeetingBot) -> str:
 
 
 def _apply_status(repo: Repository, bot: MeetingBot, ev: BotEvent, now: datetime) -> bool:
-    if bot.status in TERMINAL or ev.status is None:
+    if ev.status is None:
         return False
-    # 業者は状態の Webhook を数秒のうちに続けて送るので、届く順・処理する順が前後する
-    # （本番で、待合室 → 参加中 → 録音中が逆順に処理され「待合室」に戻った）。
-    # 業者側の時刻で比べ、いまの状態より古い知らせでは戻さない
-    if ev.at is not None and bot.status_at is not None and ev.at < bot.status_at:
+    applied = False
+
+    def change(b: MeetingBot) -> bool:
+        nonlocal applied
+        applied, at, touched = False, ev.at or now, False
+        # 参加・録音開始の時刻は、知らせが遅れて届いて状態を進めないときも残す
+        if ev.status == MeetingBotStatus.in_call and (b.joined_at is None or at < b.joined_at):
+            b.joined_at, touched = at, True
+        if ev.recording_started and b.recording_started_at is None:
+            b.recording_started_at, touched = at, True
+        # 業者は状態の Webhook を数秒のうちに続けて送るので、届く順・処理する順が前後する
+        # （本番で、待合室 → 参加中 → 録音中が逆順に処理され「待合室」に戻った）。
+        # 業者側の時刻で比べ、いまの状態より古い知らせでは戻さない
+        if b.status in TERMINAL or (ev.at is not None and b.status_at is not None
+                                    and ev.at < b.status_at):
+            return touched
+        b.status = ev.status
+        b.status_detail = ev.detail
+        b.status_at = ev.at or b.status_at
+        b.updated_at = now
+        if ev.status in (MeetingBotStatus.left, MeetingBotStatus.failed):
+            b.left_at = at
+        applied = True
+        return True
+
+    bot = repo.update_meeting_bot(bot.event_id, change) or bot
+    if not applied:
         return False
-    bot.status = ev.status
-    bot.status_detail = ev.detail
-    bot.status_at = ev.at or bot.status_at
-    bot.updated_at = now
-    if ev.status == MeetingBotStatus.in_call and bot.joined_at is None:
-        bot.joined_at = ev.at or now
-    if ev.status in (MeetingBotStatus.left, MeetingBotStatus.failed):
-        bot.left_at = ev.at or now
-    repo.save_meeting_bot(bot)
     if ev.status in TERMINAL:
         # 会議が終わった。定足数の推移を退出の時刻までで締める（知らせはもう出さない）
         presence.evaluate(repo, bot, now, notify=False)
@@ -309,17 +338,22 @@ def _apply_recording_done(repo: Repository, bot: MeetingBot, ev: BotEvent,
                           provider: MeetingBotProvider) -> bool:
     if not ev.recording_id:
         return False
-    bot.recording_id = ev.recording_id
-    bot.updated_at = now
-    if not setting.transcribe or bot.transcript_status in (TranscriptStatus.requested,
-                                                           TranscriptStatus.done):
-        repo.save_meeting_bot(bot)
+    transcript_id = None
+    if setting.transcribe and bot.transcript_status not in (TranscriptStatus.requested,
+                                                            TranscriptStatus.done):
+        # 業者の文字起こしを頼む（冪等キーは録音の ID。再送・やり直しでも1つだけ）
+        transcript_id = provider.request_transcript(ev.recording_id, setting)
+
+    def change(b: MeetingBot) -> bool:
+        b.recording_id = ev.recording_id
+        b.updated_at = now
+        # 頼んでいる間に取り込みまで済んでいたら「作成中」に戻さない
+        if transcript_id and b.transcript_status != TranscriptStatus.done:
+            b.transcript_id = transcript_id
+            b.transcript_status = TranscriptStatus.requested
+            b.transcript_detail = None
         return True
-    # 業者の文字起こしを頼む（冪等キーは録音の ID。再送・やり直しでも1つだけ）
-    bot.transcript_id = provider.request_transcript(ev.recording_id, setting)
-    bot.transcript_status = TranscriptStatus.requested
-    bot.transcript_detail = None
-    repo.save_meeting_bot(bot)
+    repo.update_meeting_bot(bot.event_id, change)
     return True
 
 
@@ -332,13 +366,15 @@ def _apply_transcript_done(repo: Repository, bot: MeetingBot, ev: BotEvent, now:
     repo.save_meeting_bot_transcript(MeetingBotTranscript(
         event_id=bot.event_id, transcript_id=transcript_id, language=result.language,
         utterances=result.utterances, fetched_at=now))
-    bot.transcript_id = transcript_id
-    bot.transcript_status = TranscriptStatus.done
-    bot.transcript_detail = None
-    bot.utterance_count = len(result.utterances)
-    bot.updated_at = now
-    repo.save_meeting_bot(bot)
-    _notify_transcript(repo, bot, now)
+
+    def change(b: MeetingBot) -> bool:
+        b.transcript_id = transcript_id
+        b.transcript_status = TranscriptStatus.done
+        b.transcript_detail = None
+        b.utterance_count = len(result.utterances)
+        b.updated_at = now
+        return True
+    _notify_transcript(repo, repo.update_meeting_bot(bot.event_id, change) or bot, now)
     return True
 
 
@@ -401,12 +437,13 @@ def purge_transcripts(repo: Repository, now: datetime) -> int:
         if now - base < timedelta(days=days):
             continue
         repo.delete_meeting_bot_transcript(event_id)
-        bot = repo.get_meeting_bot(event_id)
-        if bot is not None:
-            bot.transcript_status = TranscriptStatus.deleted
-            bot.transcript_detail = f"保存期間（{days}日）を過ぎたので消しました"
-            bot.updated_at = now
-            repo.save_meeting_bot(bot)
+
+        def change(b: MeetingBot) -> bool:
+            b.transcript_status = TranscriptStatus.deleted
+            b.transcript_detail = f"保存期間（{days}日）を過ぎたので消しました"
+            b.updated_at = now
+            return True
+        repo.update_meeting_bot(event_id, change)
         logger.info("会議ボットの文字起こしを保存期間で消しました: %s", event_id)
         purged += 1
     return purged
@@ -414,12 +451,14 @@ def purge_transcripts(repo: Repository, now: datetime) -> int:
 
 def _apply_artifact_failed(repo: Repository, bot: MeetingBot, ev: BotEvent,
                            now: datetime) -> bool:
-    bot.transcript_status = TranscriptStatus.failed
-    bot.transcript_detail = ev.detail
-    if ev.transcript_id:
-        bot.transcript_id = ev.transcript_id
-    bot.updated_at = now
-    repo.save_meeting_bot(bot)
+    def change(b: MeetingBot) -> bool:
+        b.transcript_status = TranscriptStatus.failed
+        b.transcript_detail = ev.detail
+        if ev.transcript_id:
+            b.transcript_id = ev.transcript_id
+        b.updated_at = now
+        return True
+    bot = repo.update_meeting_bot(bot.event_id, change) or bot
     _notify_once(repo, bot, "transcript_failed",
                  f"【会議ボット】「{_title(repo, bot)}」の文字起こしを作れませんでした"
                  f"（{ev.detail}）。", now)

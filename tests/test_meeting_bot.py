@@ -8,7 +8,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -829,3 +829,131 @@ def test_status_events_out_of_order_do_not_regress(repo, sent):
              "data": {"bot": {"id": "bot1"}, "data": {"code": "call_ended"}}}
     mbs.apply_events(repo, p.parse_webhook(ended), T0, p)
     assert repo.get_meeting_bot("e1").status == MeetingBotStatus.left
+
+
+@pytest.mark.parametrize("code", ["in_call_not_recording", "in_call_recording"])
+def test_status_applied_while_notice_is_being_sent_is_kept(repo, monkeypatch, code):
+    """待合室の知らせを送っている間に「参加中」が処理されても、参加中のまま残る（本番で起きた）。"""
+    repo.upsert_event(_event("e1"))
+    p = FakeProvider()
+    mbs.join_now(repo, repo.get_event("e1"), T0, provider=p)
+    sent = []
+
+    def slow_notify(repo, text, now, kind, urgent=False):
+        sent.append(text)
+        mbs.apply_events(repo, p.parse_webhook(
+            _status_body("bot1", code, at="2026-12-08T09:57:05Z")), T0, p)
+        return True
+    monkeypatch.setattr(mbs, "notify_sed", slow_notify)
+    waiting = p.parse_webhook(_status_body("bot1", "in_waiting_room", at="2026-12-08T09:57:01Z"))
+    mbs.apply_events(repo, waiting, T0, p)
+    bot = repo.get_meeting_bot("e1")
+    assert bot.status == MeetingBotStatus.in_call
+    assert bot.joined_at == datetime(2026, 12, 8, 18, 57, 5)
+    assert bot.notified == ["waiting_room"] and len(sent) == 1
+    mbs.apply_events(repo, waiting, T0, p)  # 再送でも二度は知らせない
+    assert len(sent) == 1
+    # 参加中として残るので、上限時間の見張りが働く
+    late = datetime(2026, 12, 8, 18, 57, 5) + timedelta(
+        minutes=repo.get_settings().meeting_bot.max_minutes)
+    assert mbs.enforce_limits(repo, late, p) == {"left": ["e1"]}
+
+
+def test_failed_notice_is_not_marked_as_sent(repo, monkeypatch):
+    repo.upsert_event(_event("e1"))
+    p = FakeProvider()
+    mbs.join_now(repo, repo.get_event("e1"), T0, provider=p)
+    monkeypatch.setattr(mbs, "notify_sed", lambda *a, **k: False)
+    mbs.apply_events(repo, p.parse_webhook(_status_body("bot1", "in_waiting_room")), T0, p)
+    assert repo.get_meeting_bot("e1").notified == []
+
+
+def test_recording_start_is_kept_even_when_processed_late(repo, sent):
+    """録音の開始・参加の時刻は、知らせがどの順に処理されても業者の時刻で残る。"""
+    repo.upsert_event(_event("e1"))
+    p = FakeProvider()
+    mbs.join_now(repo, repo.get_event("e1"), T0, provider=p)
+    for code, at in [("call_ended", "2026-12-08T11:00:00Z"),
+                     ("in_call_recording", "2026-12-08T09:57:06Z"),
+                     ("in_call_not_recording", "2026-12-08T09:57:05Z")]:
+        mbs.apply_events(repo, p.parse_webhook(_status_body("bot1", code, at=at)), T0, p)
+    bot = repo.get_meeting_bot("e1")
+    assert bot.status == MeetingBotStatus.left
+    assert bot.joined_at == datetime(2026, 12, 8, 18, 57, 5)
+    assert bot.recording_started_at == datetime(2026, 12, 8, 18, 57, 6)
+
+
+def test_status_applied_while_requesting_transcript_is_kept(repo, sent):
+    """文字起こしを業者に頼んでいる間に届いた状態を、古い記録で上書きしない。"""
+    repo.upsert_event(_event("e1"))
+    p = FakeProvider()
+    mbs.join_now(repo, repo.get_event("e1"), T0, provider=p)
+    original = p.request_transcript
+
+    def slow_request(recording_id, setting):
+        mbs.apply_events(repo, p.parse_webhook(_status_body("bot1", "done")), T0, p)
+        return original(recording_id, setting)
+    p.request_transcript = slow_request
+    mbs.apply_events(repo, p.parse_webhook(_artifact_body("recording.done", "bot1")), T0, p)
+    bot = repo.get_meeting_bot("e1")
+    assert bot.status == MeetingBotStatus.left
+    assert bot.transcript_status == TranscriptStatus.requested and bot.recording_id == "rec1"
+
+
+def test_firestore_update_retries_on_latest_record():
+    """Firestore の更新は、取り合いになったら最新を読み直してから書く（通信は偽物）。"""
+    from google.api_core.exceptions import Aborted
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import firestore
+    from google.cloud.firestore_v1 import _helpers
+    from google.cloud.firestore_v1.types import document, write
+    from google.cloud.firestore_v1.types import firestore as fs
+
+    from app.firestore_repo import FirestoreRepository
+    from app.models import MeetingBot
+
+    client = firestore.Client(project="test-project", credentials=AnonymousCredentials())
+    base = MeetingBot(event_id="e1", provider="fake", bot_id="b1", meeting_url=MEET,
+                      status=MeetingBotStatus.waiting_room, event_start=T0, join_at=T0,
+                      created_at=T0, updated_at=T0)
+    store = {"doc": base.model_dump(mode="json")}
+    written = []
+
+    class FakeApi:
+        def begin_transaction(self, **kw):
+            return fs.BeginTransactionResponse(transaction=b"tx")
+
+        def batch_get_documents(self, request, **kw):
+            assert request["transaction"] == b"tx"
+            yield fs.BatchGetDocumentsResponse(
+                read_time=datetime(2026, 12, 8, tzinfo=UTC),
+                found=document.Document(name=request["documents"][0],
+                                        create_time=datetime(2026, 12, 8, tzinfo=UTC),
+                                        update_time=datetime(2026, 12, 8, tzinfo=UTC),
+                                        fields=_helpers.encode_dict(store["doc"])))
+
+        def commit(self, request, **kw):
+            writes = request["writes"]
+            if not written:  # 1回目は、別の Webhook が先に「参加中」を書いた
+                written.append(None)
+                store["doc"] = base.model_copy(update={
+                    "status": MeetingBotStatus.in_call, "joined_at": T0}).model_dump(mode="json")
+                raise Aborted("contention")
+            written.append(_helpers.decode_dict(writes[0].update.fields, client))
+            return fs.CommitResponse(write_results=[write.WriteResult()],
+                                     commit_time=datetime(2026, 12, 8, tzinfo=UTC))
+
+        def rollback(self, **kw):
+            pass
+
+    client._firestore_api_internal = FakeApi()
+    fr = FirestoreRepository.__new__(FirestoreRepository)
+    fr._db = client
+
+    def mark(b):
+        b.notified.append("waiting_room")
+        return True
+    bot = fr.update_meeting_bot("e1", mark)
+    assert bot.status == MeetingBotStatus.in_call and bot.notified == ["waiting_room"]
+    assert written[-1]["status"] == "in_call" and written[-1]["joined_at"] == T0.isoformat()
+    assert written[-1]["notified"] == ["waiting_room"]

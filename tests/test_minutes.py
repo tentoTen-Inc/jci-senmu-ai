@@ -28,6 +28,7 @@ from app.models import (
     MinutesSetting,
     MinutesStatus,
     ParticipantMatch,
+    PresenceEvent,
     QuietHours,
     Settings,
     TargetScope,
@@ -495,6 +496,29 @@ def test_agenda_without_absolute_times_uses_bot_join(repo):
     _agenda(repo)
     segs = mn.bot_segments(repo, repo.get_event("ev1"), repo.get_meeting_bot_transcript("ev1"))
     assert [s.proposal for s in segs] == [None, "p1", "p1", "p1"]
+
+
+def test_agenda_uses_recording_start_before_bot_join(repo):
+    """Recall の会議後の文字起こしには絶対時刻が無い。録音の開始の時刻から発言の時刻を求める。"""
+    _bot(repo, with_at=False)
+    _agenda(repo)
+
+    def segs():
+        return [s.proposal for s in mn.bot_segments(
+            repo, repo.get_event("ev1"), repo.get_meeting_bot_transcript("ev1"))]
+    bot = repo.get_meeting_bot("ev1")
+    bot.joined_at = REC0 - timedelta(minutes=5)  # 録音より先に入っていた
+    bot.recording_started_at = REC0
+    repo.save_meeting_bot(bot)
+    assert segs() == [None, "p1", "p1", "p1"]
+    # どちらの記録も無い会議（直す前の本番の記録）は、最初の参加者の入室の時刻で代える
+    bot.joined_at = bot.recording_started_at = None
+    repo.save_meeting_bot(bot)
+    assert segs() == [None] * 4
+    person = repo.list_meeting_bot_participants("ev1")[0]
+    person.events = [PresenceEvent(action="join", at=REC0)]
+    repo.save_meeting_bot_participant(person)
+    assert segs() == [None, "p1", "p1", "p1"]
 
 
 def test_start_from_bot_skips_recording_and_drafts(repo):

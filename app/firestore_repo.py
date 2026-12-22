@@ -6,6 +6,7 @@ Repository プロトコルを満たす。ライブ接続を伴うため CI で�
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from .models import (
@@ -574,6 +575,25 @@ class FirestoreRepository:
     # --- 議事録 ---
     def save_meeting_bot(self, bot: MeetingBot) -> None:
         self._db.collection(COL_MEETING_BOTS).document(bot.event_id).set(bot.model_dump(mode="json"))
+
+    def update_meeting_bot(self, event_id: str,
+                           change: Callable[[MeetingBot], bool]) -> MeetingBot | None:
+        from google.cloud import firestore
+
+        ref = self._db.collection(COL_MEETING_BOTS).document(event_id)
+
+        @firestore.transactional
+        def run(tx):
+            snap = ref.get(transaction=tx)
+            if not snap.exists:
+                return None
+            bot = MeetingBot.model_validate(snap.to_dict())
+            if change(bot):
+                tx.set(ref, bot.model_dump(mode="json"))
+            return bot
+
+        # 会議の始まりには数件の Webhook が同時に届くので、取り合いのやり直しを多めにする
+        return run(self._db.transaction(max_attempts=10))
 
     def get_meeting_bot(self, event_id: str) -> MeetingBot | None:
         snap = self._db.collection(COL_MEETING_BOTS).document(event_id).get()
