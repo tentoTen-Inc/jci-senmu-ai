@@ -259,9 +259,12 @@ def test_auto_recording_failure_keeps_sync_and_retries(repo, fake):
     assert synced.gcal_sync_state == GcalSyncState.synced
     assert synced.meet_url and not synced.meet_auto_record
     fake.meet_fail = False
+    calls_before = len(fake.calls)
     calendar_sync.retry_pending(repo, datetime.now())  # 次の tick で録画だけ設定し直す
     event = repo.get_event("ev1")
-    assert event.meet_auto_record and "conferenceData" not in fake.calls[-1][2]
+    assert event.meet_auto_record
+    assert len(fake.calls) == calls_before  # カレンダー予定は直さない（会議も頼まない）
+    assert fake.meet_calls[-2][1].endswith("/spaces/abc-g1")  # URL の会議コードで設定
 
 
 def test_retry_pending_backfills_meet_on_upcoming_events(repo, fake, monkeypatch):

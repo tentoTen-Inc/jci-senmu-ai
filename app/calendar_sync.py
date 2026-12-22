@@ -6,6 +6,7 @@
   カレンダーから取り込むとき（P5-2）にリンク済みかどうかを判定できるようにする。
 - すべての予定に Meet を付け、自動録画をオンにする（§4.5。現地かオンラインかを分けない）。
   Meet が付いていない今後の予定は tick（`retry_pending`）で付け直す。
+  Meet はあるが自動録画がまだの予定は、カレンダー予定を直さず録画の設定だけやり直す。
 """
 from __future__ import annotations
 
@@ -117,23 +118,65 @@ def to_calendar_body(event: Event, repo: Repository | None = None, *,
     return body
 
 
+def meet_code(url: str | None) -> str | None:
+    """Meet の URL（https://meet.google.com/abc-defg-hij）から会議コードを取り出す。"""
+    if not url:
+        return None
+    code = url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return code or None
+
+
+def try_auto_recording(code: str | None, event_id: str) -> bool:
+    """会議コードの Meet を自動録画にする。できたら True（失敗は記録だけして False）。"""
+    if not code:
+        return False
+    try:
+        gcal.enable_auto_recording(code)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 録画の設定失敗で予定の反映・取込を止めない
+        logger.warning("Meet の自動録画を設定できません: event=%s err=%s", event_id, exc)
+        return False
+
+
+def meet_from_calendar(event: Event | None, item: dict, event_id: str) -> dict:
+    """カレンダー予定に付いている Meet を引き継ぐ項目（meet_url・meet_auto_record）。
+
+    予定に Meet が無い、またはシステムの記録と同じなら空を返す（記録は消さない）。
+    新しく引き継ぐ Meet は自動録画を試す。カレンダーに直接作った予定の Meet を
+    システムの Meet で置き換えない（案内済みの URL を無効にしない）ために使う。
+    """
+    url = item.get("hangoutLink")
+    if not url or (event is not None and event.meet_url == url):
+        return {}
+    code = (item.get("conferenceData") or {}).get("conferenceId") or meet_code(url)
+    return {"meet_url": url, "meet_auto_record": try_auto_recording(code, event_id)}
+
+
 def _with_meet(event: Event, res: dict) -> Event:
     """カレンダーの応答から Meet を読み取り、まだなら自動録画をオンにする。
 
     自動録画に失敗しても予定の反映は成功のまま（次の tick でまた試す）。
     """
     url = res.get("hangoutLink")
-    code = (res.get("conferenceData") or {}).get("conferenceId")
     if not url:
         return event
     auto = event.meet_auto_record and url == event.meet_url
-    if not auto and code:
-        try:
-            gcal.enable_auto_recording(code)
-            auto = True
-        except Exception as exc:  # noqa: BLE001 - 録画の設定失敗で予定の反映を止めない
-            logger.warning("Meet の自動録画を設定できません: event=%s err=%s", event.event_id, exc)
+    if not auto:
+        code = (res.get("conferenceData") or {}).get("conferenceId") or meet_code(url)
+        auto = try_auto_recording(code, event.event_id)
     return event.model_copy(update={"meet_url": url, "meet_auto_record": auto})
+
+
+def _retry_auto_recording(repo: Repository, event: Event) -> Event:
+    """Meet はあるが自動録画がまだの予定に、録画の設定だけやり直す。
+
+    カレンダー予定は直さない（カレンダーに直接作った予定の説明などを上書きしない）。
+    """
+    if not try_auto_recording(meet_code(event.meet_url), event.event_id):
+        return event
+    updated = event.model_copy(update={"meet_auto_record": True})
+    repo.upsert_event(updated)
+    return updated
 
 
 def touches_calendar(changed_fields: set[str]) -> bool:
@@ -207,9 +250,15 @@ def retry_pending(repo: Repository, now: datetime) -> dict | None:
                if e.event_id not in {u.event_id for u in unsynced}
                and e.status != EventStatus.cancelled
                and not (e.meet_url and e.meet_auto_record)]
+    unsynced_ids = {u.event_id for u in unsynced}
     targets = unsynced + no_meet[:MEET_BACKFILL_PER_TICK]
     ok = failed = 0
     for event in targets:
+        if event.event_id not in unsynced_ids and event.meet_url:
+            # Meet はある（録画だけまだ）→ 会議を頼み直さず、録画の設定だけやり直す
+            result = _retry_auto_recording(repo, event)
+            ok, failed = (ok + 1, failed) if result.meet_auto_record else (ok, failed + 1)
+            continue
         result = push_event(repo, event)
         if result.gcal_sync_state == GcalSyncState.synced:
             ok += 1
